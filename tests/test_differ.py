@@ -483,7 +483,7 @@ def test_search_exact_match(make_tree, tmp_path):
         make_tree,
         tmp_path,
         {"readme.txt": 10, "my-readme.txt": 5},
-        {"readme.txt": 12, "my-readme.txt": 5},
+        {"readme.txt": 12, "my-readme.txt": 9},
     )
     with Diff(old, new) as diff:
         contains, tc = diff.search_by_name("readme")
@@ -504,7 +504,7 @@ def test_search_exact_match(make_tree, tmp_path):
 
 
 def test_search_kind_unchanged(make_tree, tmp_path):
-    """两侧都存在且大小未变的命中应标 UNCHANGED，而非新增/删除。"""
+    """对比模式默认过滤无变化条目；include_unchanged=True 时返回并标 UNCHANGED。"""
     old, new = _pair(
         make_tree,
         tmp_path,
@@ -512,11 +512,64 @@ def test_search_kind_unchanged(make_tree, tmp_path):
         {"keepme.txt": 7, "new_keep.txt": 5},
     )
     with Diff(old, new) as diff:
-        nodes, _ = diff.search_by_name("keep")
+        default_nodes, default_total = diff.search_by_name("keep")
+        default_names = {n.name for n in default_nodes}
+        assert "keepme.txt" not in default_names
+        assert default_names == {"gone_keep.txt", "new_keep.txt"}
+        assert default_total == 2
+
+        nodes, total = diff.search_by_name("keep", include_unchanged=True)
         by_name = {n.name: n for n in nodes}
+        assert total == 3
         assert by_name["keepme.txt"].kind is ChangeKind.UNCHANGED
         assert by_name["gone_keep.txt"].kind is ChangeKind.REMOVED
         assert by_name["new_keep.txt"].kind is ChangeKind.ADDED
+
+
+def test_search_include_unchanged_and_browse_mode(make_tree, tmp_path):
+    """验证 #7：对比模式默认过滤 delta==0（含预热索引与缓存切换）；单快照浏览模式不受限制。"""
+    old, new = _pair(
+        make_tree,
+        tmp_path,
+        {"same_a.log": 100, "grow_a.log": 50},
+        {"same_a.log": 100, "grow_a.log": 200, "same_b.log": 0},
+    )
+    # 1) 对比模式：SQL 路径与内存索引路径均默认过滤 delta==0，切 include_unchanged 不串缓存
+    with Diff(old, new) as diff:
+        for use_preheat in (False, True):
+            if use_preheat:
+                diff._search_cache = None
+                diff._search_sorted = {}
+                diff.start_search_preheat()
+                assert diff.wait_search_preheat(10)
+                assert diff._sides is not None
+            n1, t1 = diff.search_by_name("a.log")
+            assert [x.name for x in n1] == ["grow_a.log"]
+            assert t1 == 1
+
+            n2, t2 = diff.search_by_name("a.log", include_unchanged=True)
+            assert {x.name for x in n2} == {"grow_a.log", "same_a.log"}
+            assert t2 == 2
+
+            # 切回 False 不被 True 的缓存污染
+            n3, t3 = diff.search_by_name("a.log", include_unchanged=False)
+            assert [x.name for x in n3] == ["grow_a.log"]
+            assert t3 == 1
+
+    # 2) 单快照浏览模式（old == new）：即使 include_unchanged=False 也正常返回所有匹配项
+    with Diff(new, new) as browse_diff:
+        assert browse_diff._is_browse is True
+        bn_sql, bt_sql = browse_diff.search_by_name(".log", include_unchanged=False)
+        assert bt_sql == 3
+        assert {x.name for x in bn_sql} == {"same_a.log", "grow_a.log", "same_b.log"}
+
+        browse_diff._search_cache = None
+        browse_diff._search_sorted = {}
+        browse_diff.start_search_preheat()
+        assert browse_diff.wait_search_preheat(10)
+        bn_mem, bt_mem = browse_diff.search_by_name(".log", include_unchanged=False)
+        assert bt_mem == 3
+        assert {x.name for x in bn_mem} == {"same_a.log", "grow_a.log", "same_b.log"}
 
 
 def test_search_cancel(monkeypatch, make_tree, tmp_path):
@@ -1221,3 +1274,112 @@ def test_partial_unrecorded_still_uses_actual(tmp_path):
     with Diff(old, new, size_source="actual") as diff:
         assert diff._size_source == "actual"
         assert diff._size_fallback is False
+
+
+def test_subtree_marks_handle_inverted_child_parent_ids(tmp_path):
+    """即使历史或异常快照存在子行 id 小于父行 id 的多级倒置，子树对比筛选仍须精准。"""
+    from core.differ import Diff
+    from core.models import Entry, SnapshotMeta
+    from core.snapshot import SNAPSHOT_FORMAT_VERSION, write_snapshot
+
+    root = r"C:\inv"
+    # 故意制造多级编号倒置：dir_a(#200) -> sub_a(#50) -> same(#10), grew(#11), rem(#12), shrank(#13)
+    old_entries = [
+        Entry(id=1, parent_id=None, name="", size=500, is_dir=True, mtime=0),
+        Entry(id=200, parent_id=1, name="dir_a", size=500, is_dir=True, mtime=0),
+        Entry(id=50, parent_id=200, name="sub_a", size=500, is_dir=True, mtime=0),
+        Entry(id=10, parent_id=50, name="same.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=11, parent_id=50, name="grew.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=12, parent_id=50, name="rem.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=13, parent_id=50, name="shrank.bin", size=200, is_dir=False, mtime=0),
+    ]
+    # 新快照同样使用不同倒置编号：dir_a(#300) -> sub_a(#60) -> same(#20), grew(#21变大), add(#22新增), shrank(#23变小)
+    new_entries = [
+        Entry(id=1, parent_id=None, name="", size=600, is_dir=True, mtime=0),
+        Entry(id=300, parent_id=1, name="dir_a", size=600, is_dir=True, mtime=0),
+        Entry(id=60, parent_id=300, name="sub_a", size=600, is_dir=True, mtime=0),
+        Entry(id=20, parent_id=60, name="same.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=21, parent_id=60, name="grew.bin", size=250, is_dir=False, mtime=0),
+        Entry(id=22, parent_id=60, name="add.bin", size=200, is_dir=False, mtime=0),
+        Entry(id=23, parent_id=60, name="shrank.bin", size=50, is_dir=False, mtime=0),
+    ]
+    old_db = str(tmp_path / "inv_old.db")
+    new_db = str(tmp_path / "inv_new.db")
+    write_snapshot(
+        old_db, root, old_entries,
+        SnapshotMeta(root=root, scanned_at=1.0, total_size=500, file_count=4, dir_count=3, format_version=SNAPSHOT_FORMAT_VERSION),
+    )
+    write_snapshot(
+        new_db, root, new_entries,
+        SnapshotMeta(root=root, scanned_at=2.0, total_size=600, file_count=4, dir_count=3, format_version=SNAPSHOT_FORMAT_VERSION),
+    )
+
+    from core.differ import Diff, matches_diff_filter
+
+    with Diff(old_db, new_db) as diff:
+        diff.ensure_marks()
+        top = diff.compare_children("")
+        assert [n.name for n in top if matches_diff_filter(n, "added")] == ["dir_a"]
+        assert [n.name for n in top if matches_diff_filter(n, "removed")] == ["dir_a"]
+        assert [n.name for n in top if matches_diff_filter(n, "grew")] == ["dir_a"]
+        assert [n.name for n in top if matches_diff_filter(n, "shrank")] == ["dir_a"]
+
+        sub = diff.compare_children("dir_a")
+        assert [n.name for n in sub if matches_diff_filter(n, "added")] == ["sub_a"]
+        assert [n.name for n in sub if matches_diff_filter(n, "removed")] == ["sub_a"]
+        assert [n.name for n in sub if matches_diff_filter(n, "grew")] == ["sub_a"]
+        assert [n.name for n in sub if matches_diff_filter(n, "shrank")] == ["sub_a"]
+
+        leaves = {n.name: n for n in diff.compare_children("dir_a\\sub_a")}
+        assert leaves["same.bin"].kind.value == "unchanged"
+        assert leaves["add.bin"].kind.value == "added"
+        assert leaves["rem.bin"].kind.value == "removed"
+        assert leaves["grew.bin"].kind.value == "grew"
+        assert leaves["shrank.bin"].kind.value == "shrank"
+
+
+def test_subtree_marks_drop_orphan_and_cycle_without_polluting_root(tmp_path):
+    """断链孤儿与成环目录须被安全丢弃，不可伪装成顶层目录污染同名合法条目；支持根 id 非 1。"""
+    from core.differ import Diff
+    from core.models import Entry, SnapshotMeta
+    from core.snapshot import SNAPSHOT_FORMAT_VERSION, write_snapshot
+
+    root = r"C:\broken"
+    # 根 id 设为 500（非 1），正常顶层目录 Users(#10) 下文件 f.bin(#20) 未变
+    # 同时混入：孤儿目录 Users(#30, parent=9999) + 互环 a(#40 <-> #41) + 自环 self(#42 -> #42)
+    old_entries = [
+        Entry(id=500, parent_id=None, name="", size=100, is_dir=True, mtime=0),
+        Entry(id=10, parent_id=500, name="Users", size=100, is_dir=True, mtime=0),
+        Entry(id=20, parent_id=10, name="f.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=30, parent_id=9999, name="Users", size=999, is_dir=True, mtime=0),
+        Entry(id=31, parent_id=30, name="ghost.bin", size=999, is_dir=False, mtime=0),
+        Entry(id=40, parent_id=41, name="cyc_a", size=50, is_dir=True, mtime=0),
+        Entry(id=41, parent_id=40, name="cyc_b", size=50, is_dir=True, mtime=0),
+        Entry(id=42, parent_id=42, name="self_cyc", size=50, is_dir=True, mtime=0),
+    ]
+    new_entries = [
+        Entry(id=600, parent_id=None, name="", size=100, is_dir=True, mtime=0),
+        Entry(id=10, parent_id=600, name="Users", size=100, is_dir=True, mtime=0),
+        Entry(id=20, parent_id=10, name="f.bin", size=100, is_dir=False, mtime=0),
+        Entry(id=35, parent_id=8888, name="Users", size=777, is_dir=True, mtime=0),
+    ]
+    old_db = str(tmp_path / "b_old.db")
+    new_db = str(tmp_path / "b_new.db")
+    write_snapshot(
+        old_db, root, old_entries,
+        SnapshotMeta(root=root, scanned_at=1.0, total_size=100, file_count=1, dir_count=2, format_version=SNAPSHOT_FORMAT_VERSION),
+    )
+    write_snapshot(
+        new_db, root, new_entries,
+        SnapshotMeta(root=root, scanned_at=2.0, total_size=100, file_count=1, dir_count=2, format_version=SNAPSHOT_FORMAT_VERSION),
+    )
+
+    with Diff(old_db, new_db) as diff:
+        diff.ensure_marks()
+        top = {n.name: n for n in diff.compare_children("")}
+        assert list(top.keys()) == ["Users"]
+        # 合法 Users 及其子文件未变，不可因同名孤儿 Users 伪装成顶层而误标新增/删除/变化
+        assert top["Users"].has_added is False
+        assert top["Users"].has_removed is False
+        assert top["Users"].has_grew is False
+        assert top["Users"].has_shrank is False

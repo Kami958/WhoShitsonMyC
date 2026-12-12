@@ -24,7 +24,8 @@ async function openDataFolder() {
 async function chooseDataFolder() {
   let res;
   try {
-    res = await state.api.choose_data_folder();
+    const cur = (_settingsDraft && _settingsDraft.app_data_dir) || "";
+    res = await state.api.choose_data_folder(cur ? { initialPath: cur } : {});
   } catch (e) {
     toast(t("folderPickFailed"), true);
     return;
@@ -59,13 +60,15 @@ let _settingsFormSnapshot = "";
 /** 用户本次打开设置页后是否真的动过控件；程序写值不算改动。 */
 let _settingsTouched = false;
 
-/** 读取设置并填充设置页控件（仅草稿，不写后端）。 */
-async function loadSettings() {
-  let s;
-  try {
-    s = await state.api.get_settings();
-  } catch (e) {
-    return;
+/** 读取设置并填充设置页控件（仅草稿，不写后端；支持复用启动阶段已取回的设置对象）。 */
+async function loadSettings(prefetched) {
+  let s = prefetched && typeof prefetched === "object" && !prefetched.error ? prefetched : null;
+  if (!s) {
+    try {
+      s = await state.api.get_settings();
+    } catch (e) {
+      return;
+    }
   }
   if (!s || s.error) {
     _settingsDraft = null;
@@ -84,8 +87,14 @@ async function loadSettings() {
     search_memory_index: s.search_memory_index !== false,
     temp_cleanup: s.temp_cleanup !== false,
     auto_check_updates: s.auto_check_updates !== false,
-    update_badge: s.update_badge !== false,
     remember_window_size: s.remember_window_size !== false,
+    close_action: _normalizeCloseAction(s.close_action),
+    tray_keep_alive: s.tray_keep_alive === true,
+    path_picker_mode: _normalizePathPickerMode(s.path_picker_mode),
+    cli_auto_approve_danger: s.cli_auto_approve_danger === true,
+    ai_gui_allow_danger: s.ai_gui_allow_danger === true,
+    safety_risk_prompt: s.safety_risk_prompt !== false,
+    cli_confirm_timeout: _normalizeCliConfirmTimeout(s.cli_confirm_timeout),
     log_sanitize: s.log_sanitize !== false,
     log_level: _normalizeLogLevel(s.log_level),
     dev_tools: !!s.dev_tools,
@@ -102,18 +111,27 @@ async function loadSettings() {
     is_admin: !!s.is_admin,
     cpu_count: s.cpu_count,
     delete_blacklist: _normalizeBlacklistDraft(s.delete_blacklist),
+    default_delete_blacklist: _normalizeBlacklistDraft(s.default_delete_blacklist),
     theme: _normalizeUiTheme(s.theme),
     size_source: _normalizeSizeSource(s.size_source),
+    ui_version: s.ui_version === "v1" ? "v1" : "v2",
+    ui_custom_titlebar: s.ui_custom_titlebar !== false,
+    ui_tree_style: _normalizeUiTreeStyle(s.ui_tree_style),
+    ui_tree_anim: String(s.ui_tree_anim || "accordion"),
+    ui_reduce_motion: !!s.ui_reduce_motion,
+    ui_anim_speed: Number.isFinite(Number(s.ui_anim_speed)) ? Number(s.ui_anim_speed) : 1.0,
+    ui_colors: s.ui_colors && typeof s.ui_colors === "object" ? Object.assign({}, s.ui_colors) : {},
+    ui_presets: Array.isArray(s.ui_presets) ? s.ui_presets.slice() : [],
     ui_parent_row_bg: s.ui_parent_row_bg === true,
     ui_parent_row_dim: s.ui_parent_row_dim === true,
     ui_hover_group_outline: s.ui_hover_group_outline === true,
     ui_hover_group_min: _normalizeHoverGroupMin(s.ui_hover_group_min),
     ui_tree_guide: s.ui_tree_guide !== false,
     ui_parent_sep: s.ui_parent_sep === true,
-    ui_toast_info_base: _normalizeToastSeconds(s.ui_toast_info_base, 2),
-    ui_toast_info_max: _normalizeToastSeconds(s.ui_toast_info_max, 20),
-    ui_toast_warn_base: _normalizeToastSeconds(s.ui_toast_warn_base, 5),
-    ui_toast_warn_max: _normalizeToastSeconds(s.ui_toast_warn_max, 30),
+    ui_toast_info_base: _normalizeToastSeconds(s.ui_toast_info_base, 2, 20),
+    ui_toast_info_max: _normalizeToastSeconds(s.ui_toast_info_max, 20, 60),
+    ui_toast_warn_base: _normalizeToastSeconds(s.ui_toast_warn_base, 5, 30),
+    ui_toast_warn_max: _normalizeToastSeconds(s.ui_toast_warn_max, 30, 120),
   };
   fillAppVersionLabel(s.version || "");
   fillSettingsFormFromDraft();
@@ -143,10 +161,10 @@ function _normalizeLogLevel(raw) {
   return "INFO";
 }
 
-/** 主题偏好：light|dark|auto；非法值回落 auto。 */
+/** 主题偏好：light|dark|auto；非法值回落 light（与后端 store_values._normalize_theme 一致）。 */
 function _normalizeUiTheme(raw) {
   const v = String(raw || "").trim().toLowerCase();
-  return v === "light" || v === "dark" ? v : "auto";
+  return v === "dark" || v === "auto" ? v : "light";
 }
 
 /** 文件大小来源：actual（实际占用，默认）| logical（逻辑占用）。 */
@@ -154,18 +172,19 @@ function _normalizeSizeSource(raw) {
   return String(raw || "").trim().toLowerCase() === "logical" ? "logical" : "actual";
 }
 
-/** 悬停分组框最少行数：0-50 收拢，非法回落 2。 */
+/** 悬停分组框最少行数：0-50 收拢，非法回落 10（与后端默认值一致）。 */
 function _normalizeHoverGroupMin(raw) {
   const n = Math.round(Number(raw));
-  if (!Number.isFinite(n)) return 2;
+  if (!Number.isFinite(n)) return 10;
   return Math.max(0, Math.min(50, n));
 }
 
-/** 提示停留秒数：1-120 收拢，非法回落默认值。 */
-function _normalizeToastSeconds(raw, fallback) {
+/** 提示停留秒数：按字段上限 [1, maxSec] 收拢，非法回落默认值。 */
+function _normalizeToastSeconds(raw, fallback, maxSec = 120) {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(1, Math.min(120, n));
+  const hi = Number.isFinite(Number(maxSec)) && Number(maxSec) >= 1 ? Number(maxSec) : 120;
+  return Math.max(1, Math.min(hi, n));
 }
 
 /** 把 UI 设置开关落到 <html>：关闭项加 class 供 CSS 反向覆盖。 */
@@ -176,6 +195,9 @@ function applyUiSettingFlags(s) {
   root.classList.toggle("ui-guide-on", !!(s && s.ui_tree_guide === true));
   root.classList.toggle("ui-psep-on", !!(s && s.ui_parent_sep === true));
 }
+
+window.getSettingsDraft = () => _settingsDraft;
+window.markSettingsTouched = () => { _settingsTouched = true; };
 
 /** 文件大小来源切换：只记到草稿，等点完成保存后才生效。
  *
@@ -188,15 +210,27 @@ function onSizeSourceChange() {
   if (_settingsDraft) _settingsDraft.size_source = val;
 }
 
-/** 设置页「界面」页签：主题选择即时生效（light/dark/auto）。 */
+/** 设置页「界面」页签：主题选择先实时预览草稿，点「完成」时统一保存（取消可无痕回滚）。 */
 async function onUiThemeChange() {
   const sel = $("#uiThemeSel");
   if (!sel) return;
   const pref = _normalizeUiTheme(sel.value);
-  if (state._settings) state._settings.theme = pref;
+  _settingsTouched = true;
   if (_settingsDraft) _settingsDraft.theme = pref;
-  applyThemeValue(pref);
-  applyThemeButton(true);
+  applyThemeValue(pref, { skipCache: true });
+  applyThemeButton(false);
+}
+
+function _normalizeCliConfirmTimeout(v) {
+  if (v === null || v === undefined || String(v).trim() === "") return 180;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 180;
+  return Math.max(15, Math.min(600, Math.round(n)));
+}
+
+function _normalizeUiTreeStyle(v) {
+  const s = String(v || "").trim().toLowerCase();
+  return ["segmented", "card", "breadcrumb", "spotlight", "columns", "legacy"].includes(s) ? s : "segmented";
 }
 
 function _normalizeBlacklistDraft(raw) {
@@ -275,6 +309,7 @@ function addBlacklistFromForm() {
   }
   list.push({ path, mode });
   _settingsDraft.delete_blacklist = list;
+  _settingsTouched = true;
   if (input) input.value = "";
   fillBlacklistSelect();
 }
@@ -290,26 +325,41 @@ function removeBlacklistSelected() {
   if (!Number.isFinite(idx) || idx < 0 || idx >= list.length) return;
   list.splice(idx, 1);
   _settingsDraft.delete_blacklist = list;
+  _settingsTouched = true;
   fillBlacklistSelect();
 }
 
 async function pickBlacklistFolder() {
   if (!state.api || !state.api.choose_folder) return;
   try {
-    const res = await state.api.choose_folder();
+    const input = $("#blacklistPath");
+    const cur = input ? String(input.value || "").trim() : "";
+    const res = await state.api.choose_folder(cur ? { initialPath: cur } : {});
     if (res && res.error) {
       toast(res.error, true);
       return;
     }
     const path = (res && res.path) || "";
     if (!path) return;
-    const input = $("#blacklistPath");
     if (input) input.value = path;
     const modeSel = $("#blacklistMode");
     if (modeSel) modeSel.value = modeSel.value || "prefix";
   } catch (e) {
     toast(String(e), true);
   }
+}
+
+function resetBlacklistDraft() {
+  if (!_settingsDraft) return;
+  const defaults = _normalizeBlacklistDraft(
+    (_settingsDraft.default_delete_blacklist && _settingsDraft.default_delete_blacklist.length
+      ? _settingsDraft.default_delete_blacklist
+      : state._settings && state._settings.default_delete_blacklist) || []
+  );
+  _settingsDraft.delete_blacklist = defaults;
+  _settingsTouched = true;
+  fillBlacklistSelect();
+  toast(t("blacklistRestoredDefault"));
 }
 
 /* ---- 性能参数：按盘保存的读取线程、处理进程数与本机测试 --------------- */
@@ -346,8 +396,17 @@ function _perfPerProc(data) {
   const v = Number(data && data.per_proc_mb) || 0;
   return v > 0 ? v : 0;
 }
-// 上限取本机逻辑核数：进程数超过核数只会多占内存，没有速度收益
-const MFT_PROCS_MAX = Math.max(2, navigator.hardwareConcurrency || 8);
+// 上限优先取后端提供的最大解析进程数 / 真实逻辑核数，避免浏览器的
+// navigator.hardwareConcurrency 与后端上限漂移。
+function _perfProcsMax(data) {
+  const fromData = Number(data && data.max_procs);
+  if (Number.isFinite(fromData) && fromData >= 2) return Math.round(fromData);
+  const fromSettings = Number(state && state._settings && state._settings.cpu_count);
+  if (Number.isFinite(fromSettings) && fromSettings >= 2) return Math.round(fromSettings);
+  const navCores = typeof navigator !== "undefined" ? Number(navigator.hardwareConcurrency) : 0;
+  if (Number.isFinite(navCores) && navCores >= 2) return Math.round(navCores);
+  return 8;
+}
 // 目录遍历线程的滑杆上限，超过这个数收益已经很小，再高只是难调
 const PERF_DIR_MAX = 8;
 // 目录遍历线程的定位上限。要跟着后端的合法范围走（那里允许到 128），
@@ -384,14 +443,15 @@ function _perfValueOf(letter) {
   return { mft, dir, procs };
 }
 
-// 自动档实际会用的进程数：全局设过就用全局值，否则按核数减一
+// 自动档实际会用的进程数：全局设过就用全局值，否则按后端自动值或核数减一
 function _perfAutoProcs() {
   const s = state._settings || {};
+  const maxP = _perfProcsMax();
   const global = Number(s.mft_procs) || 0;
-  if (global > 0) return Math.max(1, Math.min(MFT_PROCS_MAX, global));
+  if (global > 0) return Math.max(1, Math.min(maxP, global));
   const auto = Number(s.mft_procs_auto) || 0;
-  if (auto > 0) return Math.max(1, Math.min(MFT_PROCS_MAX, auto));
-  return Math.max(1, MFT_PROCS_MAX - 1);
+  if (auto > 0) return Math.max(1, Math.min(maxP, auto));
+  return Math.max(1, maxP - 1);
 }
 
 // 全局默认：恢复默认后一块盘会回到的数值
@@ -422,7 +482,7 @@ function _perfStashInputs() {
   _perfInputs[_perfDrive] = {
     mft: take(mft, 1, 8, 1),
     dir: take(dir, 1, PERF_DIR_CAP, 4),
-    procs: take(procs, 1, MFT_PROCS_MAX, 1),
+    procs: take(procs, 1, _perfProcsMax(_perfDemoOf(_perfDrive)), 1),
   };
 }
 
@@ -508,7 +568,7 @@ function _perfTicks(max) {
 }
 
 function _perfAxisMax() {
-  return _perfMode === "procs" ? MFT_PROCS_MAX : PERF_DIR_MAX;
+  return _perfMode === "procs" ? _perfProcsMax(_perfDemoOf(_perfDrive)) : PERF_DIR_MAX;
 }
 
 // 目录遍历是实测点，中间按分段直线插值，超出末点就取末点
@@ -526,40 +586,47 @@ function _perfDirCost(points, n) {
   return points[points.length - 1][1];
 }
 
-// 内存：目录遍历的线程几乎不占内存，实测一直加到十二个线程也只多八兆
-function _perfMemAt(n, perProc) {
-  if (!(perProc > 0)) return null;
-  return Math.round(n * perProc);
+function _perfMemModel(data) {
+  if (!data || typeof data !== "object") return { base: 0, per: 0 };
+  const baseRaw = Number(data.base_mem_mb) || 0;
+  const perRaw = Number(data.per_proc_mb) || 0;
+  if (baseRaw > 0) {
+    return { base: baseRaw, per: Math.max(0, perRaw) };
+  }
+  return { base: 0, per: 0 };
 }
 
-// 处理进程数模式：时间线与内存线在图上高度相同时的进程数
+function _perfMemAt(n, dataOrPerProc) {
+  if (dataOrPerProc && typeof dataOrPerProc === "object") {
+    const { base, per } = _perfMemModel(dataOrPerProc);
+    if (!(base > 0) && !(per > 0)) return null;
+    return Math.round(base + Math.max(1, Number(n) || 1) * per);
+  }
+  const perProc = Number(dataOrPerProc) || 0;
+  if (!(perProc > 0)) return null;
+  return Math.round(Math.max(1, Number(n) || 1) * perProc);
+}
+
+// 解析线程数推荐值：边际时间收益与内存成本平衡（仅在旧数据无后端 suggest 时兜底）
 function _perfBestPoint(data) {
   if (!data) return 0;
+  const maxP =
+    typeof _perfProcsMax === "function"
+      ? _perfProcsMax(data)
+      : typeof MFT_PROCS_MAX === "number"
+        ? MFT_PROCS_MAX
+        : 8;
   const single = Number(data.single_parse_s) || 0;
-  const read = Number(data.read_s) || 0;
-  if (!(single > 0)) return 0;
-  const tSpan = Math.max(single, read);
-  if (!(tSpan > 0) || MFT_PROCS_MAX < 2) return 0;
-  const perProc = _perfPerProc(data);
-  // 没采到内存时没有内存线可比，取解析耗时降到读取耗时时的进程数
-  if (!(perProc > 0)) {
-    return Math.max(1, Math.min(MFT_PROCS_MAX, Math.round(single / Math.max(read, 1e-6))));
+  if (!(single > 0) || maxP < 2) return 0;
+  const { per } = _perfMemModel(data);
+  const threshold = Math.max(0.5, 0.05 * Math.max(0, per));
+  let best = 1;
+  while (best < maxP) {
+    const gain = single / best - single / (best + 1);
+    if (gain < threshold) break;
+    best += 1;
   }
-  const memMax = Math.max(50, Math.ceil((MFT_PROCS_MAX * perProc) / 50) * 50);
-  // 时间轴用的是图上那条解析曲线本身（single / n），不是整次扫描时间。
-  // 整次扫描要取读取与解析里较慢的那段，解析降到读取以下后就变得恒定，
-  // 拿它去和内存线求交点会把交点推到右侧，圈就落在曲线之外了。
-  const gap = (n) => single / n / tSpan - (n * perProc) / memMax;
-  if (gap(1) <= 0) return 1;
-  if (gap(MFT_PROCS_MAX) >= 0) return MFT_PROCS_MAX;
-  let lo = 1;
-  let hi = MFT_PROCS_MAX;
-  for (let i = 0; i < 40; i += 1) {
-    const mid = (lo + hi) / 2;
-    if (gap(mid) > 0) lo = mid;
-    else hi = mid;
-  }
-  return (lo + hi) / 2;
+  return best;
 }
 
 // 目录遍历模式：取耗时把总降幅走完大半的最小档位。
@@ -634,20 +701,20 @@ function _perfDraw(cur) {
   const max = _perfAxisMax();
   const xOf = (n) => padL + ((n - 1) / Math.max(1, max - 1)) * cw;
   const procsMode = _perfMode === "procs";
-  const perProc = procsMode ? _perfPerProc(data) : 0;
   const threadMem = procsMode ? null : _perfThreadMem(data);
-  // 两种模式都按实测内存画线：进程模式是每进程内存乘进程数，线程模式按各档实测值
-  const hasMem = procsMode ? perProc > 0 : !!(threadMem && threadMem.length);
+  // 两种模式都按实测内存画线：进程模式使用「共享基数 + 线程增量」，线程模式按各档实测值
+  const hasMem = procsMode ? _perfMemAt(1, data) !== null : !!(threadMem && threadMem.length);
   let memMax = 0;
   if (hasMem) {
     if (procsMode) {
-      memMax = Math.max(50, Math.ceil((MFT_PROCS_MAX * perProc) / 50) * 50);
+      const topMem = _perfMemAt(_perfProcsMax(data), data) || 0;
+      memMax = Math.max(50, Math.ceil((topMem * 1.15) / 50) * 50);
     } else {
       const top = Math.max(1, ...threadMem.map((p) => p[1]));
       memMax = Math.max(10, Math.ceil(top / 10) * 10);
     }
   }
-  const memAt = (n) => (procsMode ? _perfMemAt(n, perProc) : _perfThreadMemAt(threadMem, n));
+  const memAt = (n) => (procsMode ? _perfMemAt(n, data) : _perfThreadMemAt(threadMem, n));
   const yM = (v) => padT + ch - (Math.min(v, memMax) / memMax) * ch;
 
   // 时间量程：进程模式看读取与单进程解析，线程模式看实测点的最大值
@@ -686,13 +753,11 @@ function _perfDraw(cur) {
     }
   }
 
-  // 轴名
+  // 轴名：右侧「内存」与右轴刻度左对齐，避免窄容器下被右边缘裁切
   g.fillStyle = c.text;
   g.textAlign = "left";
   g.fillText(t("perfAxisTime"), padL - 2, 12);
-  g.textAlign = "right";
-  g.fillStyle = c.text;
-  g.fillText(t("perfAxisMem"), padL + cw + padR - 6, 12);
+  g.fillText(t("perfAxisMem"), padL + cw + 6, 12);
   g.fillStyle = c.muted;
   g.textAlign = "center";
   g.fillText(t("perfLegendLine"), padL + cw / 2, 12);
@@ -700,9 +765,8 @@ function _perfDraw(cur) {
   if (!data) return;
 
   // 内存线只在真测到内存时才画。
-  // 进程模式下这条线是「每进程内存乘进程数」推算出来的，而图例说
-  // 实线为实测值、虚线为推算值，所以它必须画虚线；目录遍历那条是
-  // 各档实测的内存点直接连起来，保持实线。
+  // 进程模式下只实测了一个线程档位，其余档位由共享基数与每线程增量推算，画虚线；
+  // 目录遍历各档均实测了内存，保持实线。
   if (hasMem) {
     g.strokeStyle = c.warn;
     g.globalAlpha = 0.85;
@@ -724,14 +788,17 @@ function _perfDraw(cur) {
     g.stroke();
     g.setLineDash([]);
     g.globalAlpha = 1;
-    g.fillStyle = c.warn;
-    g.textAlign = "left";
-    const endMem = memAt(max);
-    g.fillText(
-      t("mftProcsCurveMem") + " " + Math.round(endMem) + " MB",
-      xOf(max) + 4,
-      Math.min(yM(endMem) + 12, padT + ch - 4)
-    );
+    // 滑杆接近最右侧时由当前点直接标出内存值，避免右侧重复标两遍或被边界裁切
+    if (cur < max - 1) {
+      g.fillStyle = c.warn;
+      g.textAlign = "right";
+      const endMem = memAt(max);
+      g.fillText(
+        t("mftProcsCurveMem") + " " + Math.round(endMem) + " MB",
+        xOf(max) - 4,
+        Math.max(padT + 9, yM(endMem) - 10)
+      );
+    }
   }
 
   if (procsMode) {
@@ -766,8 +833,7 @@ function _perfPointTag(g, x, y, text, color, rightEdge, topEdge, bottomEdge) {
 
 function _perfDrawProcs(g, data, m) {
   const { padL, padT, cw, ch, c, xOf, yT, yM, cur, max } = m;
-  const perProc = _perfPerProc(data);
-  const hasMem = perProc > 0;
+  const hasMem = _perfMemAt(1, data) !== null;
   const read = Number(data.read_s) || 0;
   const singleParse = Number(data.single_parse_s) || 0;
   if (!(read > 0)) return;
@@ -792,7 +858,7 @@ function _perfDrawProcs(g, data, m) {
     g.textAlign = "right";
     if (timedOut) {
       g.fillText(t("mftProcsCurveUnfinished"), padL + cw, padT + 4);
-    } else {
+    } else if (cur < max - 1) {
       g.fillText(
         t("mftProcsCurveParse") + " " + (singleParse / max).toFixed(1) + "s",
         padL + cw - 2,
@@ -852,7 +918,8 @@ function _perfDrawProcs(g, data, m) {
     );
   }
   if (hasMem) {
-    const my = yM(_perfMemAt(cur, perProc));
+    const curMem = _perfMemAt(cur, data);
+    const my = yM(curMem);
     g.fillStyle = c.warn;
     g.beginPath();
     g.arc(xOf(cur), my, 3, 0, Math.PI * 2);
@@ -861,7 +928,7 @@ function _perfDrawProcs(g, data, m) {
       g,
       xOf(cur),
       my + 13,
-      t("mftProcsCurveMem") + " " + _perfMemText(_perfMemAt(cur, perProc)),
+      t("mftProcsCurveMem") + " " + _perfMemText(curMem),
       c.warn,
       padL + cw,
       padT + 9,
@@ -967,7 +1034,7 @@ function _perfSummary() {
   if (!el || !range) return;
   const n = Number(range.value) || 1;
   const data = _perfDemoOf(_perfDrive);
-  const mb = _perfMemAt(n, _perfPerProc(data));
+  const mb = _perfMemAt(n, data);
   if (!data) {
     el.textContent = "";
     return;
@@ -1062,6 +1129,120 @@ function _perfHasAnyTest(raw) {
   });
 }
 
+/**
+ * 启动时检查数据安全风险确认状态：
+ * - 若已在设置中关闭提醒，或本次后台运行期间已通过确认，直接放行。
+ * - 否则弹出原生模态 dialog，拒绝则立即退出主窗口与后台服务。
+ */
+async function ensureSafetyRiskAccepted() {
+  const s = state._settings || {};
+  if (s.safety_risk_prompt === false || s.safety_risk_accepted === true) {
+    return true;
+  }
+  const dialog = $("#safetyRiskDialog");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return true;
+  }
+  const chk = $("#safetyRiskDontRemindChk");
+  const subtitle = $("#safetyRiskSubtitle");
+  const rejectBtn = $("#safetyRiskRejectBtn");
+  if (chk) chk.checked = false;
+  if (subtitle) {
+    subtitle.classList.remove("is-warn");
+    subtitle.textContent = t("safetyRiskDialogSubtitle");
+  }
+  if (rejectBtn) rejectBtn.removeAttribute("aria-describedby");
+  dialog.returnValue = "";
+
+  return await new Promise((resolve) => {
+    let settled = false;
+
+    function cleanup() {
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("close", onClose);
+      if (typeof offSettings === "function") offSettings();
+    }
+
+    function onCancel(e) {
+      e.preventDefault();
+      if (subtitle) {
+        subtitle.textContent = t("safetyRiskStayOpenHint");
+        subtitle.classList.add("is-warn");
+      }
+      if (rejectBtn) {
+        rejectBtn.setAttribute("aria-describedby", "safetyRiskSubtitle");
+        rejectBtn.focus();
+      }
+    }
+
+    const offSettings =
+      window.wsmcEvents && typeof window.wsmcEvents.on === "function"
+        ? window.wsmcEvents.on((event, payload) => {
+            if (settled) return;
+            if (event === "settings-applied" && payload && payload.safety_risk_prompt === false) {
+              settled = true;
+              cleanup();
+              state._settings = state._settings || {};
+              state._settings.safety_risk_prompt = false;
+              state._settings.safety_risk_accepted = true;
+              if (_settingsDraft) _settingsDraft.safety_risk_prompt = false;
+              const setChk = $("#safetyRiskPromptChk");
+              if (setChk) setChk.checked = false;
+              if (dialog.open) dialog.close("accept");
+              dialog.returnValue = "";
+              resolve(true);
+            }
+          })
+        : null;
+
+    async function onClose() {
+      const choice = dialog.returnValue;
+      dialog.returnValue = "";
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      if (choice === "accept") {
+        const dontRemind = !!(chk && chk.checked);
+        try {
+          if (state.api && typeof state.api.ack_safety_risk === "function") {
+            await state.api.ack_safety_risk(true, dontRemind);
+          }
+        } catch (e) {}
+        state._settings = state._settings || {};
+        state._settings.safety_risk_accepted = true;
+        if (dontRemind) {
+          state._settings.safety_risk_prompt = false;
+          if (_settingsDraft) _settingsDraft.safety_risk_prompt = false;
+          const setChk = $("#safetyRiskPromptChk");
+          if (setChk) setChk.checked = false;
+        }
+        resolve(true);
+        return;
+      }
+
+      try {
+        if (state.api && typeof state.api.ack_safety_risk === "function") {
+          await Promise.race([
+            state.api.ack_safety_risk(false, false),
+            new Promise((r) => setTimeout(r, 800)),
+          ]);
+        }
+      } catch (e) {}
+      try {
+        if (state.api && typeof state.api.quit_app === "function") {
+          await state.api.quit_app(true, true);
+        }
+      } catch (e) {}
+      resolve(false);
+    }
+
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onClose);
+    dialog.showModal();
+  });
+}
+
 function maybeShowPerfPrompt() {
   const overlay = $("#perfPromptOverlay");
   if (!overlay) return;
@@ -1069,7 +1250,7 @@ function maybeShowPerfPrompt() {
   if (s.perf_prompt === false) return;
   if (_perfHasAnyTest(s.perf_tests)) return;
   // 已经有别的弹窗开着时让位，避免两层模态叠在一起
-  if (document.querySelectorAll(".overlay:not(.hidden)").length) return;
+  if (document.querySelectorAll(".overlay:not(.hidden), dialog[open]").length) return;
   overlay.classList.remove("hidden");
 }
 
@@ -1333,11 +1514,18 @@ function _perfProcsDataOf(payload) {
     read_s: read,
     single_parse_s: single,
     // 内存只用测试里采到的实测值，采不到就是 0，界面据此不提内存
+    base_mem_mb: Number(payload.base_mem_mb) || 0,
     per_proc_mb: Number(payload.per_proc_mb) || 0,
+    peak_mem_mb: Number(payload.peak_mem_mb) || 0,
+    workers: Number(payload.workers) || 0,
+    max_procs: Number(payload.max_procs) || 0,
   };
-  // 交叉点很少刚好落在整数上，取右侧最近的那个整数：
-  // 进程越多解析越快，右侧就是时间更少的一侧
-  data.suggest = Math.max(1, Math.min(MFT_PROCS_MAX, Math.ceil(_perfBestPoint(data)) || 1));
+  const maxP = _perfProcsMax(data);
+  const backendSuggest = Math.round(Number(payload.suggest) || 0);
+  data.suggest =
+    backendSuggest > 0
+      ? Math.max(1, Math.min(maxP, backendSuggest))
+      : Math.max(1, Math.min(maxP, Math.ceil(_perfBestPoint(data)) || 1));
   return data;
 }
 
@@ -1486,7 +1674,7 @@ function _perfBind() {
   });
   if (procs) {
     procs.addEventListener("input", () => {
-      const n = Math.max(1, Math.min(MFT_PROCS_MAX, Number(procs.value) || 1));
+      const n = Math.max(1, Math.min(_perfProcsMax(_perfDemoOf(_perfDrive)), Number(procs.value) || 1));
       if (_perfMode === "procs") range.value = String(n);
       edited();
       _perfSummary();
@@ -1619,11 +1807,7 @@ function _perfBind() {
 
   if (!_perfEventsBound) {
     _perfEventsBound = true;
-    const prev = window.__onPyEvent;
-    window.__onPyEvent = function (event, payload) {
-      try {
-        if (typeof prev === "function") prev(event, payload);
-      } catch (e) {}
+    const onPerfEvent = function (event, payload) {
       if (event === "mft-proc-test-progress") {
         // 这一轮已经被前端判成放弃，迟到的进度不能再把面板拉回来
         if (_perfAbandoned) return;
@@ -1676,6 +1860,7 @@ function _perfBind() {
         _perfShowResult("", t("mftProcsCancelled"), false);
       }
     };
+    if (window.wsmcEvents) window.wsmcEvents.on(onPerfEvent);
   }
 
   // 恢复默认：把当前盘的三项参数清掉，回到跟随全局默认值。
@@ -1948,6 +2133,35 @@ function fillSettingsFormFromDraft() {
   if (rememberWinSizeChk) {
     rememberWinSizeChk.checked = d.remember_window_size !== false;
   }
+  const closeAct = _normalizeCloseAction(d.close_action);
+  for (const el of document.querySelectorAll('input[name="closeActionSetting"]')) {
+    el.checked = el.value === closeAct;
+  }
+  _syncCloseActionSettingWarn();
+  const trayKeepAliveChk = $("#trayKeepAliveChk");
+  if (trayKeepAliveChk) {
+    trayKeepAliveChk.checked = d.tray_keep_alive === true;
+  }
+  const pickerMode = _normalizePathPickerMode(d.path_picker_mode);
+  for (const el of document.querySelectorAll('input[name="pathPickerModeSetting"]')) {
+    el.checked = el.value === pickerMode;
+  }
+  const cliAutoApproveDangerChk = $("#cliAutoApproveDangerChk");
+  if (cliAutoApproveDangerChk) {
+    cliAutoApproveDangerChk.checked = d.cli_auto_approve_danger === true;
+  }
+  const aiGuiAllowDangerChk = $("#aiGuiAllowDangerChk");
+  if (aiGuiAllowDangerChk) {
+    aiGuiAllowDangerChk.checked = d.ai_gui_allow_danger === true;
+  }
+  const safetyRiskPromptChk = $("#safetyRiskPromptChk");
+  if (safetyRiskPromptChk) {
+    safetyRiskPromptChk.checked = d.safety_risk_prompt !== false;
+  }
+  const cliConfirmTimeoutInput = $("#cliConfirmTimeoutInput");
+  if (cliConfirmTimeoutInput) {
+    cliConfirmTimeoutInput.value = String(_normalizeCliConfirmTimeout(d.cli_confirm_timeout));
+  }
   const tempCleanupChk = $("#tempCleanupChk");
   if (tempCleanupChk) {
     tempCleanupChk.checked = d.temp_cleanup !== false;
@@ -1955,10 +2169,6 @@ function fillSettingsFormFromDraft() {
   const autoCheckUpdateChk = $("#autoCheckUpdateChk");
   if (autoCheckUpdateChk) {
     autoCheckUpdateChk.checked = d.auto_check_updates !== false;
-  }
-  const updateBadgeChk = $("#updateBadgeChk");
-  if (updateBadgeChk) {
-    updateBadgeChk.checked = d.update_badge !== false;
   }
   const logSanitizeChk = $("#logSanitizeChk");
   if (logSanitizeChk) {
@@ -1974,6 +2184,8 @@ function fillSettingsFormFromDraft() {
   }
   const uiThemeSel = $("#uiThemeSel");
   if (uiThemeSel) uiThemeSel.value = _normalizeUiTheme(d.theme);
+  const uiVersionSel = $("#uiVersionSel");
+  if (uiVersionSel) uiVersionSel.value = d.ui_version === "v1" ? "v1" : "v2";
   const sizeSrc = _normalizeSizeSource(d.size_source);
   for (const el of document.querySelectorAll('input[name="sizeSource"]')) {
     el.checked = el.value === sizeSrc;
@@ -1995,13 +2207,13 @@ function fillSettingsFormFromDraft() {
   const uiMultiselectDoubleEscChk = $("#uiMultiselectDoubleEscChk");
   if (uiMultiselectDoubleEscChk) uiMultiselectDoubleEscChk.checked = d.ui_multiselect_double_esc !== false;
   const uiToastInfoBase = $("#uiToastInfoBase");
-  if (uiToastInfoBase) uiToastInfoBase.value = String(_normalizeToastSeconds(d.ui_toast_info_base, 2));
+  if (uiToastInfoBase) uiToastInfoBase.value = String(_normalizeToastSeconds(d.ui_toast_info_base, 2, 20));
   const uiToastInfoMax = $("#uiToastInfoMax");
-  if (uiToastInfoMax) uiToastInfoMax.value = String(_normalizeToastSeconds(d.ui_toast_info_max, 20));
+  if (uiToastInfoMax) uiToastInfoMax.value = String(_normalizeToastSeconds(d.ui_toast_info_max, 20, 60));
   const uiToastWarnBase = $("#uiToastWarnBase");
-  if (uiToastWarnBase) uiToastWarnBase.value = String(_normalizeToastSeconds(d.ui_toast_warn_base, 5));
+  if (uiToastWarnBase) uiToastWarnBase.value = String(_normalizeToastSeconds(d.ui_toast_warn_base, 5, 30));
   const uiToastWarnMax = $("#uiToastWarnMax");
-  if (uiToastWarnMax) uiToastWarnMax.value = String(_normalizeToastSeconds(d.ui_toast_warn_max, 30));
+  if (uiToastWarnMax) uiToastWarnMax.value = String(_normalizeToastSeconds(d.ui_toast_warn_max, 30, 120));
   fillBlacklistSelect();
   updateDataFolderLine(d);
   updateSnapDirLine({
@@ -2319,7 +2531,8 @@ function hideStorageRecovery() {
 async function chooseStorageRecoveryFolder() {
   let res;
   try {
-    res = await state.api.choose_data_folder();
+    const cur = (_storageRecoveryState && _storageRecoveryState.path) || "";
+    res = await state.api.choose_data_folder(cur ? { initialPath: cur } : {});
   } catch (e) {
     toast(t("folderPickFailed"), true);
     return;
@@ -2350,7 +2563,11 @@ async function chooseStorageRecoveryFolder() {
 async function chooseStorageRecoverySnapshotFolder() {
   let res;
   try {
-    res = await state.api.choose_snapshot_dir();
+    const cur =
+      (_storageRecoveryState &&
+        (_storageRecoveryState.problem_path || _storageRecoveryState.path)) ||
+      "";
+    res = await state.api.choose_snapshot_dir(cur ? { initialPath: cur } : {});
   } catch (e) {
     toast(t("folderPickFailed"), true);
     return;
@@ -2406,11 +2623,18 @@ async function refreshAfterStorageChange() {
 async function chooseSnapDir() {
   let res;
   try {
+    const cur =
+      (_settingsDraft &&
+        (_settingsDraft.snapshot_dir ||
+          _settingsDraft.snapshot_dir_display ||
+          _settingsDraft.snapshot_dir_builtin)) ||
+      "";
+    const opts = cur ? { initialPath: cur } : {};
     // 优先只选不写；旧后端回退到会写盘的 API
     if (state.api.pick_snapshot_dir) {
-      res = await state.api.pick_snapshot_dir();
+      res = await state.api.pick_snapshot_dir(opts);
     } else {
-      res = await state.api.choose_snapshot_dir();
+      res = await state.api.choose_snapshot_dir(opts);
     }
   } catch (e) {
     toast(t("folderPickFailed"), true);
@@ -2453,25 +2677,25 @@ function resetSnapDirDraft() {
   updateSettingsWarnings(null);
 }
 
-/** 设置页签切换（通用 / 日志…）。 */
+/** 设置页签切换（通用 / 日志…），严格限定在 #settingsOverlay 内防止误伤其它弹窗。 */
 function switchSettingsTab(tabId) {
   const id = tabId || "general";
-  document.querySelectorAll(".settings-tab").forEach((btn) => {
+  document.querySelectorAll("#settingsOverlay .settings-tab[data-settings-tab]").forEach((btn) => {
     const on = btn.getAttribute("data-settings-tab") === id;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", on ? "true" : "false");
   });
-  document.querySelectorAll(".settings-pane").forEach((pane) => {
+  document.querySelectorAll("#settingsOverlay .settings-pane[data-settings-pane]").forEach((pane) => {
     const on = pane.getAttribute("data-settings-pane") === id;
     pane.classList.toggle("hidden", !on);
     pane.classList.toggle("active", on);
   });
-  // 测试连接只在 AI 页显示（模块本身仍由 data-module 门控）
-  const aiTest = $("#aiTestBtn");
-  if (aiTest) aiTest.classList.toggle("hidden", id !== "ai");
   if (id === "log") refreshLogView();
   // 性能页隐藏时画布宽为 0，切过去必须按真实宽度重画一次
   if (id === "perf") _perfSync();
+  if (typeof syncSettingsSearchActivePane === "function") {
+    syncSettingsSearchActivePane();
+  }
 }
 
 function _fmtLogTime(ts) {
@@ -2768,16 +2992,18 @@ async function openSettings(tabId) {
   const tab =
     typeof tabId === "string" && tabId.trim() ? tabId.trim() : "general";
   await loadSettings();
-  if (typeof loadAiSettingsDraft === "function") {
-    await loadAiSettingsDraft();
+  await refreshAutoStartUi();
+  loadSchedules();
+  if (typeof loadDirWatchStatus === "function") {
+    loadDirWatchStatus().then(() => _syncCloseActionSettingWarn()).catch(() => {});
   }
-  if (typeof applyModuleVisibility === "function") {
-    applyModuleVisibility();
-  }
+  _syncCloseActionSettingWarn();
   // 打开设置时重置检查更新状态（保留上次结果会误导）
   _lastUpdateCheck = null;
   _setCheckUpdateStatus("", null);
   _setOpenReleaseVisible(false);
+  if (typeof syncFeedbackUi === "function") syncFeedbackUi(state._settings);
+  if (typeof clearSettingsSearch === "function") clearSettingsSearch({ restoreTab: false });
   switchSettingsTab(tab);
   $("#settingsOverlay").classList.remove("hidden");
   // “未保存”判断靠快照：控件值在加载完盘列表后会被程序再改一次，
@@ -2793,7 +3019,9 @@ function _settingsBindTouchWatch() {
   const overlay = $("#settingsOverlay");
   if (!overlay || overlay.dataset.touchBound === "1") return;
   overlay.dataset.touchBound = "1";
-  const mark = () => {
+  const mark = (e) => {
+    const tgt = e && e.target;
+    if (tgt && tgt.dataset && tgt.dataset.ignoreDirty === "1") return;
     _settingsTouched = true;
   };
   overlay.addEventListener("input", mark, true);
@@ -2814,6 +3042,7 @@ function _formFingerprint() {
   const root = $("#settingsOverlay");
   if (!root) return "";
   root.querySelectorAll("input, select, textarea").forEach((el) => {
+    if (el.dataset && el.dataset.ignoreDirty === "1") return;
     const key = el.id || el.name || "";
     if (!key) return;
     let value;
@@ -2829,6 +3058,7 @@ function _formFingerprint() {
     }
     parts.push(key + "=" + value);
   });
+  parts.push("__delete_blacklist__=" + _deleteBlacklistSignature(_settingsDraft && _settingsDraft.delete_blacklist));
   return parts.join("\u0001");
 }
 
@@ -2841,9 +3071,11 @@ function closeSettingsDiscarding() {
 }
 
 function closeSettings() {
+  if (typeof clearSettingsSearch === "function") clearSettingsSearch({ restoreTab: false });
   _settingsFormSnapshot = "";
   $("#settingsOverlay").classList.add("hidden");
   _settingsDraft = null;
+  _autoStartDraftEnabled = _autoStartInitialEnabled;
   // 按盘编辑值与基线跟着草稿一起丢弃，否则关掉再打开会把已放弃的值写回配置
   _perfInputs = {};
   _perfBaseline = {};
@@ -2990,24 +3222,21 @@ function waitSettingsApplied(timeoutMs) {
   const ms = timeoutMs == null ? 120000 : timeoutMs;
   let settled = false;
   let finish = null;
-  const prev = window.__onPyEvent;
   const promise = new Promise((resolve) => {
     const timer = setTimeout(() => {
       finish({ ok: false, error: t("settingsApplyTimeout") });
     }, ms);
+    const onEvent = function (event, payload) {
+      if (event === "settings-applied") finish(payload);
+    };
     finish = (payload) => {
       if (settled) return;
       settled = true;
-      window.__onPyEvent = prev;
+      if (window.wsmcEvents) window.wsmcEvents.off(onEvent);
       clearTimeout(timer);
       resolve(payload || {});
     };
-    window.__onPyEvent = function (event, payload) {
-      try {
-        if (typeof prev === "function") prev(event, payload);
-      } catch (e) {}
-      if (event === "settings-applied") finish(payload);
-    };
+    if (window.wsmcEvents) window.wsmcEvents.on(onEvent);
   });
   return {
     promise,
@@ -3052,6 +3281,13 @@ function _settingsPayloadUnchanged(payload) {
     const b = cur[key];
     if (key === "delete_blacklist") {
       if (!_sameDeleteBlacklist(a, b)) return false;
+    } else if (key === "ui_colors") {
+      const normObj = (o) => {
+        if (!o || typeof o !== "object") return "";
+        const keys = Object.keys(o).filter((k) => o[k]).sort();
+        return keys.map((k) => `${k}:${String(o[k]).toLowerCase()}`).join("|");
+      };
+      if (normObj(a) !== normObj(b)) return false;
     } else if (typeof a === "boolean" || typeof b === "boolean") {
       if (!!a !== !!b) return false;
     } else if (typeof a === "number" || typeof b === "number") {
@@ -3063,24 +3299,38 @@ function _settingsPayloadUnchanged(payload) {
   return true;
 }
 
-/** 删除白名单按路径与模式规范化后比较，忽略顺序和大小写。 */
-function _sameDeleteBlacklist(a, b) {
-  const norm = (items) => {
-    const out = [];
-    for (const it of Array.isArray(items) ? items : []) {
-      if (!it || typeof it !== "object") continue;
-      out.push(
-        String(it.path || "").trim().toLowerCase() +
-          "\u0000" +
-          String(it.mode || "prefix").trim().toLowerCase()
-      );
-    }
-    return out.sort().join("\u0001");
-  };
-  return norm(a) === norm(b);
+/** 删除白名单按路径与模式规范化签名，忽略顺序和大小写。 */
+function _deleteBlacklistSignature(items) {
+  const out = [];
+  for (const it of Array.isArray(items) ? items : []) {
+    if (!it || typeof it !== "object") continue;
+    out.push(
+      String(it.path || "").trim().toLowerCase() +
+        "\u0000" +
+        String(it.mode || "prefix").trim().toLowerCase()
+    );
+  }
+  return out.sort().join("\u0001");
 }
 
+/** 删除白名单按路径与模式规范化后比较，忽略顺序和大小写。 */
+function _sameDeleteBlacklist(a, b) {
+  return _deleteBlacklistSignature(a) === _deleteBlacklistSignature(b);
+}
+
+let _settingsApplying = false;
+
 async function applySettingsAndClose() {
+  if (_settingsApplying) return;
+  _settingsApplying = true;
+  try {
+    await _applySettingsAndCloseInner();
+  } finally {
+    _settingsApplying = false;
+  }
+}
+
+async function _applySettingsAndCloseInner() {
   if (!_settingsDraft) {
     closeSettings();
     return;
@@ -3091,9 +3341,13 @@ async function applySettingsAndClose() {
   const mftChk = $("#mftChk");
   const searchMemIdxChk = $("#searchMemIdxChk");
   const rememberWinSizeChk = $("#rememberWinSizeChk");
+  const trayKeepAliveChk = $("#trayKeepAliveChk");
+  const cliAutoApproveDangerChk = $("#cliAutoApproveDangerChk");
+  const aiGuiAllowDangerChk = $("#aiGuiAllowDangerChk");
+  const safetyRiskPromptChk = $("#safetyRiskPromptChk");
+  const cliConfirmTimeoutInput = $("#cliConfirmTimeoutInput");
   const tempCleanupChk = $("#tempCleanupChk");
   const autoCheckUpdateChk = $("#autoCheckUpdateChk");
-  const updateBadgeChk = $("#updateBadgeChk");
   const logSanitizeChk = $("#logSanitizeChk");
   const logLevelSel = $("#logLevelSel");
   const devToolsChk = $("#devToolsChk");
@@ -3111,15 +3365,35 @@ async function applySettingsAndClose() {
     remember_window_size: rememberWinSizeChk
       ? !!rememberWinSizeChk.checked
       : (_settingsDraft.remember_window_size !== false),
+    close_action: (() => {
+      const el = document.querySelector('input[name="closeActionSetting"]:checked');
+      return el ? _normalizeCloseAction(el.value) : _normalizeCloseAction(_settingsDraft.close_action);
+    })(),
+    tray_keep_alive: trayKeepAliveChk
+      ? !!trayKeepAliveChk.checked
+      : (_settingsDraft.tray_keep_alive === true),
+    path_picker_mode: (() => {
+      const el = document.querySelector('input[name="pathPickerModeSetting"]:checked');
+      return el ? _normalizePathPickerMode(el.value) : _normalizePathPickerMode(_settingsDraft.path_picker_mode);
+    })(),
+    cli_auto_approve_danger: cliAutoApproveDangerChk
+      ? !!cliAutoApproveDangerChk.checked
+      : (_settingsDraft.cli_auto_approve_danger === true),
+    ai_gui_allow_danger: aiGuiAllowDangerChk
+      ? !!aiGuiAllowDangerChk.checked
+      : (_settingsDraft.ai_gui_allow_danger === true),
+    safety_risk_prompt: safetyRiskPromptChk
+      ? !!safetyRiskPromptChk.checked
+      : (_settingsDraft.safety_risk_prompt !== false),
+    cli_confirm_timeout: cliConfirmTimeoutInput
+      ? _normalizeCliConfirmTimeout(cliConfirmTimeoutInput.value)
+      : _normalizeCliConfirmTimeout(_settingsDraft.cli_confirm_timeout),
     temp_cleanup: tempCleanupChk
       ? !!tempCleanupChk.checked
       : (_settingsDraft.temp_cleanup !== false),
     auto_check_updates: autoCheckUpdateChk
       ? !!autoCheckUpdateChk.checked
       : (_settingsDraft.auto_check_updates !== false),
-    update_badge: updateBadgeChk
-      ? !!updateBadgeChk.checked
-      : (_settingsDraft.update_badge !== false),
     log_sanitize: logSanitizeChk
       ? !!logSanitizeChk.checked
       : (_settingsDraft.log_sanitize !== false),
@@ -3127,6 +3401,26 @@ async function applySettingsAndClose() {
       ? _normalizeLogLevel(logLevelSel.value)
       : _normalizeLogLevel(_settingsDraft.log_level),
     dev_tools: devToolsChk ? !!devToolsChk.checked : _settingsDraft.dev_tools === true,
+    theme: $("#uiThemeSel")
+      ? _normalizeUiTheme($("#uiThemeSel").value)
+      : _normalizeUiTheme(_settingsDraft.theme),
+    ui_version: $("#uiVersionSel")
+      ? ($("#uiVersionSel").value === "v1" ? "v1" : "v2")
+      : (_settingsDraft.ui_version || "v2"),
+    ui_custom_titlebar: $("#uiCustomTitlebarChk")
+      ? !!$("#uiCustomTitlebarChk").checked
+      : (_settingsDraft.ui_custom_titlebar !== false),
+    ui_tree_style: $("#uiTreeStyleSel")
+      ? _normalizeUiTreeStyle($("#uiTreeStyleSel").value)
+      : _normalizeUiTreeStyle(_settingsDraft.ui_tree_style),
+    ui_tree_anim: $("#uiTreeAnimSel")
+      ? String($("#uiTreeAnimSel").value || "accordion")
+      : String(_settingsDraft.ui_tree_anim || "accordion"),
+    ui_reduce_motion: !!_settingsDraft.ui_reduce_motion,
+    ui_anim_speed: $("#uiAnimSpeedRange")
+      ? (Number($("#uiAnimSpeedRange").value) || 1.0)
+      : (Number(_settingsDraft.ui_anim_speed) || 1.0),
+    ui_colors: Object.assign({}, (_settingsDraft && _settingsDraft.ui_colors) || {}),
     ui_parent_row_bg: $("#uiParentBgChk")
       ? !!$("#uiParentBgChk").checked
       : (_settingsDraft.ui_parent_row_bg === true),
@@ -3156,17 +3450,17 @@ async function applySettingsAndClose() {
       ? !!$("#uiMultiselectDoubleEscChk").checked
       : _settingsDraft.ui_multiselect_double_esc !== false,
     ui_toast_info_base: $("#uiToastInfoBase")
-      ? _normalizeToastSeconds($("#uiToastInfoBase").value, 2)
-      : _normalizeToastSeconds(_settingsDraft.ui_toast_info_base, 2),
+      ? _normalizeToastSeconds($("#uiToastInfoBase").value, 2, 20)
+      : _normalizeToastSeconds(_settingsDraft.ui_toast_info_base, 2, 20),
     ui_toast_info_max: $("#uiToastInfoMax")
-      ? _normalizeToastSeconds($("#uiToastInfoMax").value, 20)
-      : _normalizeToastSeconds(_settingsDraft.ui_toast_info_max, 20),
+      ? _normalizeToastSeconds($("#uiToastInfoMax").value, 20, 60)
+      : _normalizeToastSeconds(_settingsDraft.ui_toast_info_max, 20, 60),
     ui_toast_warn_base: $("#uiToastWarnBase")
-      ? _normalizeToastSeconds($("#uiToastWarnBase").value, 5)
-      : _normalizeToastSeconds(_settingsDraft.ui_toast_warn_base, 5),
+      ? _normalizeToastSeconds($("#uiToastWarnBase").value, 5, 30)
+      : _normalizeToastSeconds(_settingsDraft.ui_toast_warn_base, 5, 30),
     ui_toast_warn_max: $("#uiToastWarnMax")
-      ? _normalizeToastSeconds($("#uiToastWarnMax").value, 30)
-      : _normalizeToastSeconds(_settingsDraft.ui_toast_warn_max, 30),
+      ? _normalizeToastSeconds($("#uiToastWarnMax").value, 30, 120)
+      : _normalizeToastSeconds(_settingsDraft.ui_toast_warn_max, 30, 120),
     snapshot_dir: _settingsDraft.snapshot_dir_is_custom
       ? (_settingsDraft.snapshot_dir || "")
       : "",
@@ -3201,28 +3495,48 @@ async function applySettingsAndClose() {
   const prevSizeSource = _normalizeSizeSource(
     (state._settings && state._settings.size_source) || "actual"
   );
+  const runningUiVersion = "v1";
+  const prevUiVersion = String((state._settings && state._settings.ui_version) || runningUiVersion).toLowerCase();
+  const nextUiVersion = String(payload.ui_version || "v1").toLowerCase();
+  const uiVersionChanged = nextUiVersion !== prevUiVersion || nextUiVersion !== runningUiVersion;
 
   // 提交前先比一遍：与当前生效设置没有差异时，提示语换成「没有改动」
   const unchanged = _settingsPayloadUnchanged(payload);
 
-  const doneBtn = $("#settingsDoneBtn");
-  if (doneBtn) doneBtn.disabled = true;
+  // 开机自动启动与其他设置一致：在点「完成」时才统一提交注册或注销
+  const autoStartChk = $("#autoStartChk");
+  const desiredAutoStart = autoStartChk ? !!autoStartChk.checked : _autoStartDraftEnabled;
+  const autoStartChanged = !!(
+    autoStartChk &&
+    !autoStartChk.disabled &&
+    _autoStartLoaded &&
+    desiredAutoStart !== _autoStartInitialEnabled
+  );
 
-  // AI 配置单独提交，不进通用 apply_settings payload
-  if (typeof applyAiSettingsDraft === "function") {
-    try {
-      const aiRes = await applyAiSettingsDraft();
-      if (aiRes && aiRes.error) {
+  const doneBtn = $("#settingsDoneBtn");
+  if (autoStartChanged) {
+    if (desiredAutoStart) {
+      if (!_lastAutoStartStatus) {
+        await refreshAutoStartUi({ preserveChecked: true });
+      }
+      const registered = await openTaskConfirmDialog(false);
+      if (!registered) return;
+    } else {
+      if (doneBtn) doneBtn.disabled = true;
+      const removed = await removeAutoStartTask();
+      if (!removed) {
         if (doneBtn) doneBtn.disabled = false;
-        toast(aiRes.error, true);
         return;
       }
-    } catch (e) {
+    }
+    if (unchanged && !maybeMigrate && !uiVersionChanged) {
       if (doneBtn) doneBtn.disabled = false;
-      toast(String(e), true);
+      closeSettings();
       return;
     }
   }
+
+  if (doneBtn) doneBtn.disabled = true;
 
   // 先关设置页，避免阻塞感；需要迁移时立刻出进度遮罩
   closeSettings();
@@ -3258,8 +3572,18 @@ async function applySettingsAndClose() {
     } else if (kick && Object.prototype.hasOwnProperty.call(kick, "search_memory_index")) {
       state.searchMemoryIndex = kick.search_memory_index !== false;
     }
-    applyUiSettingFlags(state._settings);
+    if (!uiVersionChanged) {
+      applyUiSettingFlags(state._settings);
+      if (state._settings && state._settings.theme) {
+        applyThemeValue(state._settings.theme);
+        applyThemeButton(false);
+      }
+    } else {
+      try { localStorage.setItem("wsmc_ui_version", nextUiVersion); } catch (_) {}
+    }
     applyToastTiming(state._settings);
+    syncScheduleDaemonHint();
+    if (typeof refreshDirWatchExitBanner === "function") refreshDirWatchExitBanner();
     toast(t(unchanged ? "settingsUnchanged" : "settingsApplied"));
     if (payload.use_mft && state._settings && !state._settings.is_admin) {
       toastWarn(t("mftNeedAdmin"));
@@ -3269,6 +3593,9 @@ async function applySettingsAndClose() {
       loadSnapshots();
     }
     await _rerunAfterSettingsApplied(prevSizeSource);
+    if (uiVersionChanged) {
+      await _restartForUiVersionSwitch(nextUiVersion);
+    }
     return;
   }
 
@@ -3303,8 +3630,27 @@ async function applySettingsAndClose() {
   } else if (Object.prototype.hasOwnProperty.call(res || {}, "search_memory_index")) {
     state.searchMemoryIndex = res.search_memory_index !== false;
   }
-  applyUiSettingFlags(state._settings);
+  if (!uiVersionChanged) {
+    applyUiSettingFlags(state._settings);
+    if (state._settings && state._settings.theme) {
+      applyThemeValue(state._settings.theme);
+      applyThemeButton(false);
+    }
+    if (state.api && typeof state.api.sync_window_chrome === "function" && state._settings) {
+      state.api.sync_window_chrome({
+        theme: state._settings.theme,
+        lang: state._settings.lang,
+        custom_titlebar:
+          (state._settings.ui_version || "v2") === "v2" &&
+          state._settings.ui_custom_titlebar !== false,
+      }).catch(() => {});
+    }
+  } else {
+    try { localStorage.setItem("wsmc_ui_version", nextUiVersion); } catch (_) {}
+  }
   applyToastTiming(state._settings);
+  syncScheduleDaemonHint();
+  if (typeof refreshDirWatchExitBanner === "function") refreshDirWatchExitBanner();
   const dirChanged = !!(res && res.snapshot_dir_changed);
   const mig = (res && res.migrate) || {};
 
@@ -3317,6 +3663,28 @@ async function applySettingsAndClose() {
     loadSnapshots();
   }
   await _rerunAfterSettingsApplied(prevSizeSource);
+  if (uiVersionChanged) {
+    await _restartForUiVersionSwitch(nextUiVersion);
+  }
+}
+
+async function _restartForUiVersionSwitch(targetVer) {
+  const isZh = typeof LANG === "string" ? LANG !== "en" : true;
+  toast(
+    isZh
+      ? (targetVer === "v2" ? "已切换至新版界面，正在重启应用…" : "已切换至经典旧版界面，正在重启应用…")
+      : (targetVer === "v2" ? "Switched to Modern UI. Restarting..." : "Switched to Classic UI. Restarting...")
+  );
+  setTimeout(async () => {
+    try {
+      if (state.api && typeof state.api.restart_app === "function") {
+        const r = await state.api.restart_app();
+        if (r && r.error) toast(r.error, true);
+        return;
+      }
+    } catch (_) {}
+    location.replace(targetVer === "v2" ? "/v2/index.html" : "/");
+  }, 260);
 }
 
 /**
@@ -3405,15 +3773,14 @@ async function resetSettingsToDefaults() {
   }
   state._settings = Object.assign(state._settings || {}, res || {});
   state.searchMemoryIndex = res.search_memory_index !== false;
-  // AI 配置已由后端 reset 清掉；刷新设置页草稿
-  if (typeof loadAiSettingsDraft === "function") {
-    try {
-      await loadAiSettingsDraft();
-    } catch (e) {}
-  }
-  // 主题 / 语言与后端对齐
+  const runningUiVer = "v1";
+  const resetUiVer = String((res && res.ui_version) || "v2").toLowerCase();
+  const willSwitchUi = resetUiVer !== runningUiVer;
+  // 主题 / 语言与后端对齐；即将重启切换界面版本时跳过对旧窗的 v2 样式写入，防止闪烁
   applyThemeValue(res.theme);
-  applyUiSettingFlags(res);
+  if (!willSwitchUi) {
+    applyUiSettingFlags(res);
+  }
   applyToastTiming(res);
   const lang = res.lang === "zh" || res.lang === "en" ? res.lang : "en";
   // setLang 会 syncBackend；后端已是默认，值相同不写盘
@@ -3430,7 +3797,14 @@ async function resetSettingsToDefaults() {
     search_memory_index: res.search_memory_index !== false,
     temp_cleanup: res.temp_cleanup !== false,
     auto_check_updates: res.auto_check_updates !== false,
-    update_badge: res.update_badge !== false,
+    remember_window_size: res.remember_window_size !== false,
+    close_action: _normalizeCloseAction(res.close_action),
+    tray_keep_alive: res.tray_keep_alive === true,
+    path_picker_mode: _normalizePathPickerMode(res.path_picker_mode),
+    cli_auto_approve_danger: res.cli_auto_approve_danger === true,
+    ai_gui_allow_danger: res.ai_gui_allow_danger === true,
+    safety_risk_prompt: res.safety_risk_prompt !== false,
+    cli_confirm_timeout: _normalizeCliConfirmTimeout(res.cli_confirm_timeout),
     log_sanitize: res.log_sanitize !== false,
     log_level: _normalizeLogLevel(res.log_level),
     dev_tools: !!res.dev_tools,
@@ -3443,22 +3817,1399 @@ async function resetSettingsToDefaults() {
     is_admin: !!res.is_admin,
     cpu_count: res.cpu_count,
     delete_blacklist: _normalizeBlacklistDraft(res.delete_blacklist),
+    default_delete_blacklist: _normalizeBlacklistDraft(
+      res.default_delete_blacklist || (state._settings && state._settings.default_delete_blacklist)
+    ),
     theme: _normalizeUiTheme(res.theme),
     size_source: _normalizeSizeSource(res.size_source),
+    ui_version: res.ui_version === "v1" ? "v1" : "v2",
+    ui_custom_titlebar: res.ui_custom_titlebar !== false,
+    ui_tree_style: _normalizeUiTreeStyle(res.ui_tree_style),
+    ui_tree_anim: String(res.ui_tree_anim || "accordion"),
+    ui_reduce_motion: !!res.ui_reduce_motion,
+    ui_anim_speed: Number.isFinite(Number(res.ui_anim_speed)) ? Number(res.ui_anim_speed) : 1.0,
+    ui_colors: res.ui_colors && typeof res.ui_colors === "object" ? Object.assign({}, res.ui_colors) : {},
+    ui_presets: Array.isArray(res.ui_presets) ? res.ui_presets.slice() : [],
     ui_parent_row_bg: res.ui_parent_row_bg === true,
     ui_parent_row_dim: res.ui_parent_row_dim === true,
     ui_hover_group_outline: res.ui_hover_group_outline === true,
     ui_hover_group_min: _normalizeHoverGroupMin(res.ui_hover_group_min),
     ui_tree_guide: res.ui_tree_guide !== false,
     ui_parent_sep: res.ui_parent_sep === true,
-    ui_toast_info_base: _normalizeToastSeconds(res.ui_toast_info_base, 2),
-    ui_toast_info_max: _normalizeToastSeconds(res.ui_toast_info_max, 20),
-    ui_toast_warn_base: _normalizeToastSeconds(res.ui_toast_warn_base, 5),
-    ui_toast_warn_max: _normalizeToastSeconds(res.ui_toast_warn_max, 30),
+    ui_toast_info_base: _normalizeToastSeconds(res.ui_toast_info_base, 2, 20),
+    ui_toast_info_max: _normalizeToastSeconds(res.ui_toast_info_max, 20, 60),
+    ui_toast_warn_base: _normalizeToastSeconds(res.ui_toast_warn_base, 5, 30),
+    ui_toast_warn_max: _normalizeToastSeconds(res.ui_toast_warn_max, 30, 120),
   };
   fillSettingsFormFromDraft();
   updateSettingsWarnings(res);
+  _settingsTouched = false;
+  _settingsFormSnapshot = _formFingerprint();
   toast(t("resetSettingsDone"));
+  // 旧版 v1 恢复默认后默认界面版本会切回 v2，与当前运行界面不匹配时立即触发重启切换
+  if (willSwitchUi) {
+    try { localStorage.setItem("wsmc_ui_version", resetUiVer); } catch (_) {}
+    await _restartForUiVersionSwitch(resetUiVer);
+    return;
+  }
   // 恢复默认也会把口径改回实际占用，与保存设置走同一套重画判断
   await _rerunAfterSettingsApplied(prevSource);
+}
+
+function _normalizeCloseAction(v) {
+  const s = String(v || "").trim().toLowerCase();
+  return s === "tray" || s === "exit" ? s : "ask";
+}
+
+function _normalizePathPickerMode(v) {
+  return String(v || "").trim().toLowerCase() === "native" ? "native" : "builtin";
+}
+
+function _countEnabledSchedules() {
+  return Array.isArray(_scheduleRules)
+    ? _scheduleRules.filter((r) => r && r.enabled).length
+    : 0;
+}
+
+function _countEnabledDirWatch() {
+  if (typeof getDirWatchEnabledCount === "function") {
+    return Number(getDirWatchEnabledCount() || 0);
+  }
+  return 0;
+}
+
+function _syncCloseActionSettingWarn() {
+  const el = $("#closeActionSettingWarn");
+  if (!el) return;
+  const checked = document.querySelector('input[name="closeActionSetting"]:checked');
+  const val = checked
+    ? _normalizeCloseAction(checked.value)
+    : _normalizeCloseAction(
+        _settingsDraft
+          ? _settingsDraft.close_action
+          : state && state._settings
+            ? state._settings.close_action
+            : "ask"
+      );
+  if (val !== "exit") {
+    el.classList.add("hidden");
+    el.classList.remove("is-warn");
+    el.textContent = "";
+    return;
+  }
+  const schedCnt = _countEnabledSchedules();
+  const dwCnt = _countEnabledDirWatch();
+  if (schedCnt > 0 || dwCnt > 0) {
+    el.textContent = t("closeActionExitWarnActive", schedCnt, dwCnt);
+    el.classList.add("is-warn");
+  } else {
+    el.textContent = t("closeActionExitHint");
+    el.classList.remove("is-warn");
+  }
+  el.classList.remove("hidden");
+}
+
+async function switchCloseActionToTray(btn) {
+  if (!state.api || typeof state.api.apply_settings !== "function") return;
+  if (btn) btn.disabled = true;
+  const waiter = typeof waitSettingsApplied === "function" ? waitSettingsApplied(15000) : null;
+  try {
+    const kick = await state.api.apply_settings({ close_action: "tray" });
+    if (kick && kick.error) {
+      if (waiter) waiter.cancel();
+      if (typeof _isDirWatchOpen === "function" && _isDirWatchOpen() && typeof _showDirWatchNotice === "function") {
+        _showDirWatchNotice(kick.error, true);
+      } else {
+        toast(kick.error, true);
+      }
+      return;
+    }
+    let finalRes = kick;
+    if (kick && kick.started && waiter) {
+      finalRes = await waiter.promise;
+    } else if (waiter) {
+      waiter.cancel();
+    }
+    if (!finalRes || finalRes.cancelled || finalRes.ok === false || finalRes.error) {
+      const errMsg = (finalRes && finalRes.error) || t("settingsApplyFailed");
+      if (typeof _isDirWatchOpen === "function" && _isDirWatchOpen() && typeof _showDirWatchNotice === "function") {
+        _showDirWatchNotice(errMsg, true);
+      } else {
+        toast(errMsg, true);
+      }
+      return;
+    }
+    state._settings = Object.assign(state._settings || {}, finalRes, { close_action: "tray" });
+    if (_settingsDraft) _settingsDraft.close_action = "tray";
+    for (const el of document.querySelectorAll('input[name="closeActionSetting"]')) {
+      el.checked = el.value === "tray";
+    }
+    _syncCloseActionSettingWarn();
+    syncScheduleDaemonHint();
+    if (typeof refreshDirWatchExitBanner === "function") refreshDirWatchExitBanner();
+    if (typeof _isDirWatchOpen === "function" && _isDirWatchOpen() && typeof _showDirWatchNotice === "function") {
+      _showDirWatchNotice(t("switchedToTrayDone"), false);
+    } else {
+      toast(t("switchedToTrayDone"));
+    }
+  } catch (e) {
+    if (waiter) waiter.cancel();
+    toast(String(e), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function _syncCloseChoiceScheduleWarn() {
+  const item = $("#closeChoiceExitItem");
+  const desc = $("#closeChoiceExitDesc");
+  const schedCnt = _countEnabledSchedules();
+  const dwCnt = _countEnabledDirWatch();
+  const hasActive = schedCnt > 0 || dwCnt > 0;
+  if (item) item.classList.toggle("is-warn", hasActive);
+  if (desc) {
+    desc.textContent = hasActive
+      ? t("closeChoiceExitWarnDetail", schedCnt, dwCnt)
+      : t("closeChoiceExitDesc");
+  }
+}
+
+function openCloseChoiceDialog() {
+  const ov = $("#closeChoiceOverlay");
+  if (!ov) return;
+  const radios = document.querySelectorAll('input[name="closeChoiceRadio"]');
+  for (const el of radios) {
+    el.checked = el.value === "tray";
+  }
+  const chk = $("#closeChoiceRememberChk");
+  if (chk) chk.checked = false;
+  _syncCloseChoiceScheduleWarn();
+  ov.classList.remove("hidden");
+  // 实时同步定时任务与目录监控启用状态，保证退出界面提醒绝对准确
+  if (state.api && typeof state.api.list_schedules === "function") {
+    state.api
+      .list_schedules()
+      .then((res) => {
+        if (res && Array.isArray(res.rules)) {
+          _scheduleRules = res.rules;
+          _syncCloseChoiceScheduleWarn();
+        }
+      })
+      .catch(() => {});
+  }
+  if (typeof loadDirWatchStatus === "function") {
+    loadDirWatchStatus()
+      .then(() => _syncCloseChoiceScheduleWarn())
+      .catch(() => {});
+  }
+}
+
+function closeCloseChoiceDialog() {
+  const ov = $("#closeChoiceOverlay");
+  if (ov) ov.classList.add("hidden");
+}
+
+async function submitCloseChoiceDialog() {
+  const sel = document.querySelector('input[name="closeChoiceRadio"]:checked');
+  const action = sel && sel.value === "exit" ? "exit" : "tray";
+  const chk = $("#closeChoiceRememberChk");
+  const remember = !!(chk && chk.checked);
+  closeCloseChoiceDialog();
+  if (remember && state.api && typeof state.api.apply_settings === "function") {
+    try {
+      await state.api.apply_settings({ close_action: action });
+      if (state._settings) state._settings.close_action = action;
+    } catch (_) {}
+  }
+  if (state.api && typeof state.api.confirm_close_action === "function") {
+    const res = await state.api.confirm_close_action(action, remember);
+    if (res && res.code === "BUSY") {
+      toastWarn(t("closeExitBusyWarn"));
+    } else if (res && res.error) {
+      toast(res.error, true);
+    }
+  }
+}
+
+let _lastAutoStartStatus = null;
+let _autoStartLoaded = false;
+let _autoStartInitialEnabled = false;
+let _autoStartDraftEnabled = false;
+let _taskConfirmResolver = null;
+let _taskConfirmBusy = false;
+
+function _syncAutoStartDriftBanner(checked) {
+  const banner = $("#autoStartDriftBanner");
+  if (!banner) return;
+  const st = _lastAutoStartStatus;
+  const show = !!(st && st.installed && st.path_mismatch && checked);
+  banner.classList.toggle("hidden", !show);
+}
+
+function _applyAutoStartStatus(st, opts) {
+  const preserveChecked = !!(opts && opts.preserveChecked);
+  _lastAutoStartStatus = st;
+  _autoStartLoaded = true;
+  const enabled = !!(st.installed && st.enabled);
+  _autoStartInitialEnabled = enabled;
+  const chk = $("#autoStartChk");
+  if (chk) {
+    chk.disabled = st.supported === false;
+    if (!preserveChecked) {
+      chk.checked = enabled;
+      _autoStartDraftEnabled = enabled;
+    } else {
+      _autoStartDraftEnabled = !!chk.checked;
+    }
+  } else if (!preserveChecked) {
+    _autoStartDraftEnabled = enabled;
+  }
+  _syncAutoStartDriftBanner(_autoStartDraftEnabled);
+  if (typeof syncScheduleDaemonHint === "function") syncScheduleDaemonHint();
+  if (!preserveChecked) _settingsRefreshSnapshotIfUntouched();
+}
+
+async function refreshAutoStartUi(opts) {
+  if (!state.api || typeof state.api.get_auto_start_status !== "function") return null;
+  let st = null;
+  try {
+    st = await state.api.get_auto_start_status();
+  } catch (_) {
+    return null;
+  }
+  if (!st || st.error) return null;
+  _applyAutoStartStatus(st, opts);
+  return st;
+}
+
+function _resolveTaskConfirm(val) {
+  const fn = _taskConfirmResolver;
+  _taskConfirmResolver = null;
+  if (typeof fn === "function") fn(!!val);
+}
+
+function openTaskConfirmDialog(isUpdate) {
+  const ov = $("#taskConfirmOverlay");
+  if (!ov) return Promise.resolve(false);
+  if (_taskConfirmResolver) _resolveTaskConfirm(false);
+  const st = _lastAutoStartStatus || {};
+  const titleEl = $("#taskConfirmTitle");
+  if (titleEl) {
+    titleEl.textContent = isUpdate ? t("taskConfirmUpdateTitle") : t("taskConfirmTitle");
+  }
+  const nameEl = $("#taskConfirmName");
+  if (nameEl) nameEl.textContent = st.task_name || "WhoShitsOnMyC_AutoStart";
+  const pathEl = $("#taskConfirmPath");
+  if (pathEl) pathEl.textContent = st.expected_command || "";
+  ov.classList.remove("hidden");
+  return new Promise((resolve) => {
+    _taskConfirmResolver = resolve;
+  });
+}
+
+function closeTaskConfirmDialog() {
+  if (_taskConfirmBusy) return;
+  const ov = $("#taskConfirmOverlay");
+  if (ov) ov.classList.add("hidden");
+  _resolveTaskConfirm(false);
+}
+
+async function confirmRegisterAutoStart() {
+  if (_taskConfirmBusy) return;
+  _taskConfirmBusy = true;
+  const okBtn = $("#taskConfirmOkBtn");
+  if (okBtn) okBtn.disabled = true;
+  let ok = false;
+  try {
+    const res = await state.api.register_auto_start();
+    const ov = $("#taskConfirmOverlay");
+    if (ov) ov.classList.add("hidden");
+    if (res && res.ok) {
+      ok = true;
+      toast(t("autoStartRegistered"));
+      if (res.status) {
+        _applyAutoStartStatus(res.status);
+      } else {
+        await refreshAutoStartUi();
+      }
+    } else {
+      toast((res && res.error) || "Register failed", true);
+      await refreshAutoStartUi();
+    }
+  } catch (e) {
+    const ov = $("#taskConfirmOverlay");
+    if (ov) ov.classList.add("hidden");
+    toast(String(e), true);
+    await refreshAutoStartUi();
+  } finally {
+    _taskConfirmBusy = false;
+    if (okBtn) okBtn.disabled = false;
+    _resolveTaskConfirm(ok);
+  }
+}
+
+/** 仅修改设置页草稿，点击「完成」后才统一登记或移除任务计划。 */
+function handleAutoStartToggle(checked) {
+  _autoStartDraftEnabled = !!checked;
+  _syncAutoStartDriftBanner(_autoStartDraftEnabled);
+  if (typeof syncScheduleDaemonHint === "function") syncScheduleDaemonHint();
+}
+
+/** 路径漂移横幅「移除自启」：改为在草稿中关闭开关，点「完成」后注销。 */
+function markAutoStartRemovedInDraft() {
+  const chk = $("#autoStartChk");
+  if (chk) chk.checked = false;
+  _autoStartDraftEnabled = false;
+  _settingsTouched = true;
+  _syncAutoStartDriftBanner(false);
+  if (typeof syncScheduleDaemonHint === "function") syncScheduleDaemonHint();
+}
+
+/** 路径漂移横幅「更新路径」：弹出显式确认框，确认后更新已登记路径。 */
+async function fixAutoStartPath() {
+  if (!_lastAutoStartStatus) {
+    await refreshAutoStartUi({ preserveChecked: true });
+  }
+  await openTaskConfirmDialog(true);
+}
+
+async function removeAutoStartTask() {
+  if (!state.api || typeof state.api.unregister_auto_start !== "function") return false;
+  try {
+    const res = await state.api.unregister_auto_start();
+    if (res && res.ok) {
+      toast(t("autoStartRemoved"));
+      if (res.status) {
+        _applyAutoStartStatus(res.status);
+      } else {
+        await refreshAutoStartUi();
+      }
+      return true;
+    }
+    toast((res && res.error) || "Remove failed", true);
+    await refreshAutoStartUi();
+    return false;
+  } catch (e) {
+    toast(String(e), true);
+    await refreshAutoStartUi();
+    return false;
+  }
+}
+
+// ---- 阶段二：自动扫描任务列表、运行态中止与触发历史 ----
+
+let _scheduleRules = [];
+let _scheduleRunningRuns = [];
+let _scheduleHistory = [];
+let _scheduleHistoryTotal = 0;
+let _schedActiveTab = "tasks";
+let _schedHighlightRunId = 0;
+let _schedEditingId = "";
+let _schedListRefreshTimer = null;
+let _schedLastReloadAt = 0;
+let _schedHistoryReqSeq = 0;
+let _schedDialogExtraWired = false;
+const _schedStoppingKeys = new Set();
+
+function _schedWeekdayText(wd) {
+  const keys = ["schedMon", "schedTue", "schedWed", "schedThu", "schedFri", "schedSat", "schedSun"];
+  return t(keys[Math.max(0, Math.min(6, Number(wd) || 0))]);
+}
+
+function _schedFormatHM(h, m) {
+  return `${String(Number(h) || 0).padStart(2, "0")}:${String(Number(m) || 0).padStart(2, "0")}`;
+}
+
+function _schedResolveIntervalMinutes(r) {
+  const explicit = Number(r && r.interval_minutes);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
+  const unit = String((r && r.interval_unit) || "").trim().toLowerCase();
+  const val = Number(r && r.interval_value);
+  if (Number.isFinite(val) && val > 0) {
+    if (unit === "minute") return Math.round(val);
+    if (unit === "day") return Math.round(val) * 1440;
+    if (unit === "hour") return Math.round(val) * 60;
+  }
+  const hours = Number((r && r.hours) || 6);
+  return Math.max(1, Number.isFinite(hours) ? Math.round(hours) : 6) * 60;
+}
+
+/** 读取后端下发的下一次触发毫秒时间戳（单一权威口径，前端不再重复推算）；非定时或停用返回 0。 */
+function _computeRuleNextTriggerMs(r) {
+  if (!r || !r.enabled || r.kind !== "time") return 0;
+  const backendTs = Number(r.next_trigger_at);
+  return Number.isFinite(backendTs) && backendTs > 0 ? backendTs * 1000 : 0;
+}
+
+/** 格式化剩余触发时长：按最大单位平衡至最多两级，优先使用 Intl.DurationFormat。 */
+function _formatScheduleDuration(diffMs) {
+  const totalMins = Math.max(1, Math.ceil(diffMs / 60000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const minutes = totalMins % 60;
+  const parts = {};
+  if (days > 0) {
+    parts.days = days;
+    if (hours > 0) parts.hours = hours;
+  } else if (hours > 0) {
+    parts.hours = hours;
+    if (minutes > 0) parts.minutes = minutes;
+  } else {
+    parts.minutes = minutes;
+  }
+  if (typeof Intl !== "undefined" && typeof Intl.DurationFormat === "function") {
+    try {
+      const loc = LANG === "zh" ? "zh-CN" : "en";
+      const style = LANG === "zh" ? "long" : "short";
+      return new Intl.DurationFormat(loc, { style }).format(parts);
+    } catch (_) {}
+  }
+  if (LANG === "zh") {
+    let out = "";
+    if (parts.days) out += `${parts.days}天`;
+    if (parts.hours) out += `${parts.hours}小时`;
+    if (parts.minutes) out += `${parts.minutes}分钟`;
+    return out || "1分钟";
+  }
+  const segs = [];
+  if (parts.days) segs.push(`${parts.days}d`);
+  if (parts.hours) segs.push(`${parts.hours}h`);
+  if (parts.minutes) segs.push(`${parts.minutes}m`);
+  return segs.join(" ") || "1m";
+}
+
+function _formatScheduleNextText(nextMs, nowMs) {
+  if (!(nextMs > 0)) return "";
+  const diffMs = nextMs - (Number.isFinite(nowMs) ? nowMs : Date.now());
+  if (diffMs <= 0) return t("schedNextSoon");
+  if (diffMs < 60000) return t("schedNextUnderMin");
+  return t("schedNextIn", _formatScheduleDuration(diffMs));
+}
+
+function _isSchedulePaneVisible() {
+  const ov = $("#scheduleOverlay");
+  return !!(ov && !ov.classList.contains("hidden"));
+}
+
+function _schedTriggerTypeLabel(type, kind) {
+  const ty = String(type || "").trim().toLowerCase();
+  const kd = String(kind || "").trim().toLowerCase();
+  if (ty === "threshold" || kd === "free_below") return t("schedTriggerTypeThreshold");
+  if (ty === "interval") return t("schedTriggerTypeInterval");
+  if (ty === "daily") return t("schedTriggerTypeDaily");
+  if (ty === "weekly") return t("schedTriggerTypeWeekly");
+  if (ty === "manual" || kd === "manual") return t("schedTriggerTypeManual");
+  return t("schedTriggerTypeTime");
+}
+
+function _schedHistoryStatusInfo(status) {
+  const st = String(status || "").trim().toLowerCase();
+  if (st === "running") return { cls: "is-accent", text: t("schedRunStatusRunning") };
+  if (st === "ok") return { cls: "is-ok", text: t("schedRunStatusOk") };
+  if (st === "cancelled") return { cls: "is-warn", text: t("schedRunStatusCancelled") };
+  if (st === "error") return { cls: "is-err", text: t("schedRunStatusError") };
+  return { cls: "is-subtle", text: st || "-" };
+}
+
+function _syncScheduleRunningToGlobal(runs) {
+  const next = Array.isArray(runs) ? runs.filter((r) => r && typeof r === "object") : [];
+  _scheduleRunningRuns = next;
+  if (typeof state === "object" && state) {
+    state._runningScheduleRuns = next;
+  }
+  const btn = $("#scheduleBtn");
+  if (btn) btn.classList.toggle("is-running", next.length > 0);
+}
+function _schedFindRunningForRule(rule) {
+  if (!rule || !Array.isArray(_scheduleRunningRuns) || !_scheduleRunningRuns.length) return null;
+  const rid = String(rule.id || "").trim();
+  if (!rid) return null;
+  return (
+    _scheduleRunningRuns.find(
+      (run) => run && (String(run.task_id || "") === rid || String(run.job_id || "") === rid)
+    ) || null
+  );
+}
+
+function _renderScheduleTabCounts() {
+  const tasksCnt = $("#schedTasksCount");
+  if (tasksCnt) {
+    const n = Array.isArray(_scheduleRules) ? _scheduleRules.length : 0;
+    tasksCnt.textContent = n > 0 ? String(n) : "";
+  }
+  const histCnt = $("#schedHistoryCount");
+  if (histCnt) {
+    const m = Math.max(
+      Number(_scheduleHistoryTotal || 0),
+      Array.isArray(_scheduleHistory) ? _scheduleHistory.length : 0
+    );
+    histCnt.textContent = m > 0 ? String(m) : "";
+  }
+}
+
+function _renderScheduleFootSummary() {
+  const summary = $("#schedSummary");
+  if (!summary) return;
+  if (_schedActiveTab === "history") {
+    const total = Math.max(
+      Number(_scheduleHistoryTotal || 0),
+      Array.isArray(_scheduleHistory) ? _scheduleHistory.length : 0
+    );
+    summary.textContent = t("schedHistorySummary", total);
+  } else {
+    const rules = Array.isArray(_scheduleRules) ? _scheduleRules : [];
+    const enabledCount = rules.filter((r) => r && r.enabled).length;
+    summary.textContent = t("schedSummary", enabledCount, rules.length);
+  }
+}
+
+function _wireScheduleDialogExtra() {
+  if (_schedDialogExtraWired) return;
+  const tabTasks = $("#schedTabTasks");
+  const tabHistory = $("#schedTabHistory");
+  if (!tabTasks && !tabHistory) return;
+  _schedDialogExtraWired = true;
+  const tabs = [tabTasks, tabHistory].filter(Boolean);
+  tabs.forEach((btn, idx) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-sched-tab") || "tasks";
+      switchScheduleTab(target);
+    });
+    btn.addEventListener("keydown", (e) => {
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextBtn = tabs[nextIdx];
+        if (nextBtn) {
+          nextBtn.focus();
+          switchScheduleTab(nextBtn.getAttribute("data-sched-tab") || "tasks");
+        }
+      }
+    });
+  });
+  const refreshBtn = $("#schedHistoryRefreshBtn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      loadScheduleHistory();
+    });
+  }
+  const clearBtn = $("#schedHistoryClearBtn");
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      clearScheduleHistory();
+    });
+  }
+}
+
+function switchScheduleTab(tab, opts) {
+  _wireScheduleDialogExtra();
+  const next = tab === "history" ? "history" : "tasks";
+  _schedActiveTab = next;
+  const tabTasks = $("#schedTabTasks");
+  const tabHistory = $("#schedTabHistory");
+  const paneTasks = $("#schedPaneTasks");
+  const paneHistory = $("#schedPaneHistory");
+  if (tabTasks) {
+    tabTasks.classList.toggle("active", next === "tasks");
+    tabTasks.setAttribute("aria-selected", next === "tasks" ? "true" : "false");
+    tabTasks.tabIndex = next === "tasks" ? 0 : -1;
+  }
+  if (tabHistory) {
+    tabHistory.classList.toggle("active", next === "history");
+    tabHistory.setAttribute("aria-selected", next === "history" ? "true" : "false");
+    tabHistory.tabIndex = next === "history" ? 0 : -1;
+  }
+  if (paneTasks) paneTasks.classList.toggle("hidden", next !== "tasks");
+  if (paneHistory) paneHistory.classList.toggle("hidden", next !== "history");
+  const addBtn = $("#schedAddBtn");
+  if (addBtn) addBtn.classList.toggle("hidden", next !== "tasks");
+  _renderScheduleFootSummary();
+  if (next === "history") {
+    closeScheduleForm();
+    if (!opts || opts.reload !== false) {
+      loadScheduleHistory({ highlightRunId: opts && opts.highlightRunId });
+    } else {
+      renderScheduleHistory({ scrollHighlight: !!(opts && opts.highlightRunId) });
+    }
+  } else {
+    _schedHighlightRunId = 0;
+    _syncScheduleCountdownTimer();
+  }
+}
+
+async function openScheduleDialog(opts) {
+  _wireScheduleDialogExtra();
+  const ov = $("#scheduleOverlay");
+  if (!ov) return;
+  const targetTab = opts && opts.tab === "history" ? "history" : "tasks";
+  const highlightRunId = Number(opts && opts.highlightRunId) || 0;
+  _schedHighlightRunId = targetTab === "history" && highlightRunId > 0 ? highlightRunId : 0;
+  closeScheduleForm();
+  // 收起可能展开的帮助面板
+  ov.querySelectorAll(".settings-help-panel").forEach((p) => p.classList.add("hidden"));
+  ov.querySelectorAll(".settings-q.open").forEach((b) => b.classList.remove("open"));
+  ov.classList.remove("hidden");
+  switchScheduleTab(targetTab, { reload: false, highlightRunId: _schedHighlightRunId });
+  if (state.api && typeof state.api.get_settings === "function") {
+    try {
+      const latest = await state.api.get_settings();
+      if (latest && typeof latest === "object") {
+        state._settings = Object.assign(state._settings || {}, latest);
+      }
+    } catch (_) { /* 读取失败时退回已有缓存 */ }
+  }
+  await refreshAutoStartUi();
+  await Promise.all([
+    loadSchedules(),
+    loadScheduleHistory({
+      highlightRunId: targetTab === "history" ? _schedHighlightRunId : 0,
+      quiet: targetTab !== "history",
+    }),
+  ]);
+  syncScheduleDaemonHint();
+  _refreshScheduleCountdowns();
+  _syncScheduleCountdownTimer();
+}
+
+async function openScheduleHistory(highlightRunId) {
+  const rid = Number(highlightRunId) || 0;
+  await openScheduleDialog({ tab: "history", highlightRunId: rid });
+}
+
+function closeScheduleDialog() {
+  const ov = $("#scheduleOverlay");
+  if (ov) {
+    ov.classList.add("hidden");
+    ov.querySelectorAll(".settings-help-panel").forEach((p) => p.classList.add("hidden"));
+    ov.querySelectorAll(".settings-q.open").forEach((b) => b.classList.remove("open"));
+  }
+  _schedHighlightRunId = 0;
+  closeScheduleForm();
+  _stopScheduleCountdownTimer();
+}
+
+function _stopScheduleCountdownTimer() {
+  if (_schedListRefreshTimer) {
+    clearInterval(_schedListRefreshTimer);
+    _schedListRefreshTimer = null;
+  }
+}
+
+function _refreshScheduleCountdowns() {
+  const list = $("#schedList");
+  if (!list) return;
+  const nowMs = Date.now();
+  let needReload = false;
+  list.querySelectorAll(".sched-next[data-next-ms]").forEach((el) => {
+    const nextMs = Number(el.getAttribute("data-next-ms"));
+    if (!(nextMs > 0)) return;
+    el.textContent = _formatScheduleNextText(nextMs, nowMs);
+    if (nowMs >= nextMs) needReload = true;
+  });
+  if (needReload && nowMs - _schedLastReloadAt >= 10000) {
+    _schedLastReloadAt = nowMs;
+    loadSchedules();
+  }
+}
+
+function _syncScheduleCountdownTimer() {
+  const hasActiveTime =
+    Array.isArray(_scheduleRules) &&
+    _scheduleRules.some((r) => r && r.enabled && r.kind === "time");
+  if (_isSchedulePaneVisible() && hasActiveTime) {
+    if (!_schedListRefreshTimer) {
+      _schedListRefreshTimer = setInterval(_refreshScheduleCountdowns, 15000);
+    }
+  } else {
+    _stopScheduleCountdownTimer();
+  }
+}
+
+function _schedRuleDesc(r) {
+  if (r.kind === "free_below") {
+    return t("schedDescFreeBelow", r.threshold_gb);
+  }
+  if (r.mode === "interval") {
+    const unit = r.interval_unit || "hour";
+    const val = r.interval_value || r.hours || 6;
+    return t("schedDescInterval", val, unit);
+  }
+  const hm = _schedFormatHM(r.hour, r.minute);
+  if (r.mode === "weekly") {
+    return t("schedDescWeekly", _schedWeekdayText(r.weekday), hm);
+  }
+  return t("schedDescDaily", hm);
+}
+
+function syncScheduleIntervalRange() {
+  const unitSel = $("#schedUnitSel");
+  const valInput = $("#schedHoursInput");
+  if (!unitSel || !valInput) return;
+  const unit = unitSel.value || "hour";
+  const bounds = unit === "minute" ? [5, 1440] : (unit === "day" ? [1, 365] : [1, 168]);
+  valInput.min = String(bounds[0]);
+  valInput.max = String(bounds[1]);
+}
+
+function syncScheduleFormUi() {
+  const checked = document.querySelector('input[name="schedKindRadio"]:checked');
+  const kind = checked ? checked.value : "time";
+  const timeOpts = $("#schedTimeOpts");
+  const belowOpts = $("#schedBelowOpts");
+  if (timeOpts) timeOpts.classList.toggle("hidden", kind !== "time");
+  if (belowOpts) belowOpts.classList.toggle("hidden", kind !== "free_below");
+  const modeSel = $("#schedModeSel");
+  const mode = modeSel ? modeSel.value : "daily";
+  const ivBox = $("#schedIntervalBox");
+  const wkBox = $("#schedWeeklyBox");
+  const ckBox = $("#schedClockBox");
+  if (ivBox) ivBox.classList.toggle("hidden", mode !== "interval");
+  if (wkBox) wkBox.classList.toggle("hidden", mode !== "weekly");
+  if (ckBox) ckBox.classList.toggle("hidden", mode === "interval");
+  syncScheduleIntervalRange();
+}
+
+function showScheduleFormError(msg) {
+  const el = $("#schedFormErr");
+  if (!el) return;
+  const text = String(msg || "").trim();
+  el.textContent = text;
+  el.classList.toggle("hidden", !text);
+}
+
+function openScheduleForm(rule) {
+  if (_schedActiveTab !== "tasks") {
+    switchScheduleTab("tasks", { reload: false });
+  }
+  const form = $("#schedForm");
+  if (!form) return;
+  _schedEditingId = rule && rule.id ? String(rule.id) : "";
+  const formTitle = $("#schedFormTitle");
+  if (formTitle) {
+    formTitle.textContent = t(_schedEditingId ? "schedFormTitleEdit" : "schedFormTitleAdd");
+  }
+  const rootInput = $("#schedRootInput");
+  if (rootInput) rootInput.value = (rule && rule.root) || "C:\\";
+  const kind = (rule && rule.kind) || "time";
+  for (const el of document.querySelectorAll('input[name="schedKindRadio"]')) {
+    el.checked = el.value === kind;
+  }
+  const modeSel = $("#schedModeSel");
+  if (modeSel) modeSel.value = (rule && rule.mode) || "daily";
+  const unitSel = $("#schedUnitSel");
+  if (unitSel) unitSel.value = (rule && rule.interval_unit) || "hour";
+  const hrsInput = $("#schedHoursInput");
+  if (hrsInput) hrsInput.value = String((rule && (rule.interval_value || rule.hours)) || 6);
+  const wdSel = $("#schedWeekdaySel");
+  if (wdSel) wdSel.value = String((rule && rule.weekday != null) ? rule.weekday : 0);
+  const timeInput = $("#schedTimeInput");
+  if (timeInput) {
+    timeInput.value = _schedFormatHM(
+      rule && rule.hour != null ? rule.hour : 3,
+      rule && rule.minute != null ? rule.minute : 0
+    );
+  }
+  const thInput = $("#schedThresholdInput");
+  if (thInput) thInput.value = String((rule && rule.threshold_gb) || 10);
+  showScheduleFormError("");
+  syncScheduleFormUi();
+  const empty = $("#schedEmpty");
+  if (empty) empty.classList.add("hidden");
+  form.classList.remove("hidden");
+  if (typeof form.scrollIntoView === "function") {
+    form.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeScheduleForm() {
+  const form = $("#schedForm");
+  if (form) form.classList.add("hidden");
+  _schedEditingId = "";
+  showScheduleFormError("");
+  const empty = $("#schedEmpty");
+  const rules = Array.isArray(_scheduleRules) ? _scheduleRules : [];
+  if (empty) empty.classList.toggle("hidden", rules.length > 0);
+}
+
+function syncScheduleDaemonHint() {
+  const rules = Array.isArray(_scheduleRules) ? _scheduleRules : [];
+  const enabledCount = rules.filter((r) => r && r.enabled).length;
+  const hasEnabled = enabledCount > 0;
+  const autoOn = !!(
+    _lastAutoStartStatus &&
+    _lastAutoStartStatus.installed &&
+    _lastAutoStartStatus.enabled
+  );
+  const closeAct = _normalizeCloseAction(
+    state && state._settings ? state._settings.close_action : "ask"
+  );
+  const exitOnClose = closeAct === "exit";
+  const missingAuto = hasEnabled && !autoOn;
+
+  const pill = $("#schedStatusPill");
+  const pillText = $("#schedStatusPillText");
+  if (pill && pillText) {
+    pill.classList.toggle("is-warn", exitOnClose);
+    pill.classList.toggle("is-ok", !exitOnClose);
+    pillText.textContent = t(exitOnClose ? "schedStatusWarn" : "schedStatusOk");
+    pill.title = t(exitOnClose ? "schedDaemonWarnExit" : "schedDaemonHintOk");
+  }
+
+  const banner = $("#schedWarnBanner");
+  const bannerText = $("#schedDaemonHint");
+  const switchBtn = $("#schedSwitchTrayBtn");
+  if (banner && bannerText) {
+    let msg = "";
+    if (exitOnClose && missingAuto) {
+      msg = t("schedDaemonWarnExitNoAuto");
+    } else if (exitOnClose) {
+      msg = t("schedDaemonWarnExit");
+    } else if (missingAuto) {
+      msg = t("schedDaemonWarnNoAuto");
+    }
+    bannerText.textContent = msg;
+    bannerText.classList.toggle("is-warn", !!msg);
+    banner.classList.toggle("hidden", !msg);
+    banner.classList.toggle("is-warn", !!msg);
+    if (switchBtn) switchBtn.classList.toggle("hidden", !exitOnClose);
+  }
+
+  _renderScheduleTabCounts();
+  _renderScheduleFootSummary();
+  _syncCloseActionSettingWarn();
+}
+
+async function stopScheduleRun(runId, taskId, btn) {
+  const rid = Number(runId) || 0;
+  const tid = String(taskId || "").trim();
+  const lockKey = `${rid}|${tid}`;
+  if (_schedStoppingKeys.has(lockKey)) return;
+  _schedStoppingKeys.add(lockKey);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("schedStoppingBtn");
+  }
+  try {
+    let res = null;
+    if (state.api && typeof state.api.cancel_schedule_run === "function") {
+      res = await state.api.cancel_schedule_run(rid > 0 ? rid : null, tid || null);
+    } else if (state.api && typeof state.api.cancel_scan === "function") {
+      res = await state.api.cancel_scan();
+    }
+    if (res && res.error) {
+      toast(t("schedStopFailed", res.error), true);
+    } else if (res && res.matched === false && !res.cancelled) {
+      toast(t("schedStopNoneRunning"));
+    } else {
+      toast(t("schedStopSuccess"));
+    }
+    if (res && Array.isArray(res.running_runs)) {
+      _syncScheduleRunningToGlobal(res.running_runs);
+    }
+    await Promise.all([
+      loadSchedules(),
+      loadScheduleHistory({ quiet: true }),
+    ]);
+  } catch (e) {
+    toast(t("schedStopFailed", String(e)), true);
+  } finally {
+    _schedStoppingKeys.delete(lockKey);
+    renderSchedules();
+    if (_schedActiveTab === "history") renderScheduleHistory();
+  }
+}
+
+function _renderOrphanRunningBanner(rules) {
+  const banner = $("#schedRunningBanner");
+  if (!banner) return;
+  const runs = Array.isArray(_scheduleRunningRuns) ? _scheduleRunningRuns : [];
+  const ruleIds = new Set((rules || []).map((r) => String((r && r.id) || "")).filter(Boolean));
+  const orphans = runs.filter((run) => {
+    if (!run) return false;
+    const tid = String(run.task_id || run.job_id || "");
+    return !tid || !ruleIds.has(tid);
+  });
+  banner.textContent = "";
+  if (!orphans.length) {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+  for (const run of orphans) {
+    const row = document.createElement("div");
+    row.className = "sched-running-banner-row";
+    const rid = Number(run.run_id) || 0;
+    const label = rid > 0 ? t("snapAutoRunTag", rid) : t("schedRunningBadge");
+    const path = String(run.path || "");
+    const reason = String(run.reason || run.trigger_detail || "").trim();
+    const textWrap = document.createElement("span");
+    textWrap.className = "panel-banner-text";
+    textWrap.textContent =
+      t("schedRunningToast", label, path) + (reason ? ` · ${reason}` : "");
+    row.appendChild(textWrap);
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn-danger compact sched-stop-btn";
+    const stopping =
+      run.phase === "cancelling" || _schedStoppingKeys.has(`${rid}|${run.task_id || ""}`);
+    stopBtn.disabled = stopping;
+    stopBtn.textContent = t(stopping ? "schedStoppingBtn" : "schedStopScanBtn");
+    stopBtn.onclick = () => stopScheduleRun(rid, run.task_id || "", stopBtn);
+    row.appendChild(stopBtn);
+    banner.appendChild(row);
+  }
+}
+
+function renderSchedules() {
+  const list = $("#schedList");
+  const empty = $("#schedEmpty");
+  const form = $("#schedForm");
+  if (!list) return;
+  list.innerHTML = "";
+  const rules = Array.isArray(_scheduleRules) ? _scheduleRules : [];
+  const formOpen = !!(form && !form.classList.contains("hidden"));
+  if (empty) empty.classList.toggle("hidden", rules.length > 0 || formOpen);
+  list.classList.toggle("hidden", rules.length === 0);
+  _renderOrphanRunningBanner(rules);
+  syncScheduleDaemonHint();
+  const nowMs = Date.now();
+  for (const r of rules) {
+    const runningRun = _schedFindRunningForRule(r);
+    const item = document.createElement("div");
+    item.className =
+      "panel-row sched-item" +
+      (r.enabled ? "" : " is-off") +
+      (runningRun ? " is-running" : "");
+    const kindText = _schedTriggerTypeLabel("", r.kind);
+    const metaParts = [`<span>${escapeHtml(_schedRuleDesc(r))}</span>`];
+    if (runningRun) {
+      const reasonTxt = String(runningRun.reason || runningRun.trigger_detail || "").trim();
+      if (reasonTxt) {
+        metaParts.push(`<span class="panel-meta-sep">·</span><span>${escapeHtml(reasonTxt)}</span>`);
+      }
+    } else if (!r.enabled) {
+      metaParts.push(`<span class="panel-meta-sep">·</span><span>${escapeHtml(t("schedMetaDisabled"))}</span>`);
+    } else if (r.kind === "time") {
+      const nextMs = _computeRuleNextTriggerMs(r);
+      const nextText = _formatScheduleNextText(nextMs, nowMs);
+      const nextTitle = nextMs > 0 ? t("schedNextExactTitle", fmtTime(nextMs / 1000)) : "";
+      if (nextText) {
+        metaParts.push(
+          `<span class="panel-meta-sep">·</span><span class="sched-next" data-sched-id="${escapeHtml(r.id || "")}" data-next-ms="${Math.round(nextMs)}" title="${escapeHtml(nextTitle)}">${escapeHtml(nextText)}</span>`
+        );
+      }
+      if (r.last_triggered_at > 0) {
+        metaParts.push(`<span class="panel-meta-sep">·</span><span>${escapeHtml(t("schedMetaLast", fmtTime(r.last_triggered_at)))}</span>`);
+      }
+    } else {
+      const metaText =
+        r.last_triggered_at > 0
+          ? t("schedMetaLast", fmtTime(r.last_triggered_at))
+          : t("schedMetaWaiting");
+      metaParts.push(`<span class="panel-meta-sep">·</span><span>${escapeHtml(metaText)}</span>`);
+    }
+
+    let runningBadgeHtml = "";
+    let stopBtnHtml = "";
+    if (runningRun) {
+      const runId = Number(runningRun.run_id) || 0;
+      const runTag = runId > 0 ? `${t("snapAutoRunTag", runId)} · ${t("schedRunningBadge")}` : t("schedRunningBadge");
+      runningBadgeHtml = `<span class="panel-tag is-accent">${escapeHtml(runTag)}</span>`;
+      const isStopping =
+        runningRun.phase === "cancelling" ||
+        _schedStoppingKeys.has(`${runId}|${r.id || ""}`);
+      stopBtnHtml = `<button class="btn-danger compact sched-stop-btn" type="button"${isStopping ? " disabled" : ""}>${escapeHtml(t(isStopping ? "schedStoppingBtn" : "schedStopScanBtn"))}</button>`;
+    }
+
+    item.innerHTML = `
+      <input type="checkbox" class="panel-row-chk sched-toggle-chk" ${r.enabled ? "checked" : ""} aria-label="enable" />
+      <div class="panel-row-main">
+        <div class="panel-row-top">
+          <span class="panel-row-title" title="${escapeHtml(r.root || "")}">${escapeHtml(r.root || "")}</span>
+          <span class="panel-tag is-subtle">${escapeHtml(kindText)}</span>
+          ${runningBadgeHtml}
+        </div>
+        <div class="panel-row-sub">${metaParts.join("")}</div>
+      </div>
+      <div class="panel-row-acts">
+        ${stopBtnHtml}
+        <button class="btn-ghost compact sched-edit-btn" type="button">${escapeHtml(t("schedEditBtn"))}</button>
+        <button class="btn-ghost compact sched-del-btn" type="button">${escapeHtml(t("schedDeleteBtn"))}</button>
+      </div>`;
+    const chk = item.querySelector(".sched-toggle-chk");
+    if (chk) {
+      chk.onchange = async () => {
+        const res = await state.api.toggle_schedule(r.id, chk.checked);
+        if (res && res.error) {
+          toast(res.error, true);
+          await loadSchedules();
+        } else if (res && Array.isArray(res.rules)) {
+          _scheduleRules = res.rules;
+          if (Array.isArray(res.running_runs)) _syncScheduleRunningToGlobal(res.running_runs);
+          renderSchedules();
+        }
+      };
+    }
+    const stopBtn = item.querySelector(".sched-stop-btn");
+    if (stopBtn && runningRun) {
+      stopBtn.onclick = () => stopScheduleRun(runningRun.run_id, r.id, stopBtn);
+    }
+    const editBtn = item.querySelector(".sched-edit-btn");
+    if (editBtn) editBtn.onclick = () => openScheduleForm(r);
+    const delBtn = item.querySelector(".sched-del-btn");
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        const res = await state.api.delete_schedule(r.id);
+        if (res && res.error) {
+          toast(res.error, true);
+          return;
+        }
+        if (res && Array.isArray(res.rules)) _scheduleRules = res.rules;
+        else _scheduleRules = _scheduleRules.filter((x) => x.id !== r.id);
+        if (res && Array.isArray(res.running_runs)) _syncScheduleRunningToGlobal(res.running_runs);
+        if (_schedEditingId === r.id) closeScheduleForm();
+        renderSchedules();
+        toast(t("schedDeleted"));
+      };
+    }
+    list.appendChild(item);
+  }
+  _syncScheduleCountdownTimer();
+}
+
+async function loadSchedules() {
+  if (!state.api || typeof state.api.list_schedules !== "function") return;
+  try {
+    const res = await state.api.list_schedules();
+    if (res && Array.isArray(res.rules)) {
+      _scheduleRules = res.rules;
+      if (Array.isArray(res.running_runs)) {
+        _syncScheduleRunningToGlobal(res.running_runs);
+      }
+      renderSchedules();
+    }
+  } catch (_) {}
+}
+
+function renderScheduleHistory(opts) {
+  const list = $("#schedHistoryList");
+  const empty = $("#schedHistoryEmpty");
+  const clearBtn = $("#schedHistoryClearBtn");
+  if (!list) return;
+  const items = Array.isArray(_scheduleHistory) ? _scheduleHistory : [];
+  list.textContent = "";
+  list.classList.toggle("hidden", items.length === 0);
+  if (empty) empty.classList.toggle("hidden", items.length > 0);
+  if (clearBtn) clearBtn.disabled = items.length === 0;
+  _renderScheduleTabCounts();
+  _renderScheduleFootSummary();
+
+  let highlightEl = null;
+  for (const item of items) {
+    const rid = Number(item.run_id) || 0;
+    const st = String(item.status || "").trim().toLowerCase();
+    const stInfo = _schedHistoryStatusInfo(st);
+    const isHighlight = _schedHighlightRunId > 0 && rid === _schedHighlightRunId;
+
+    const row = document.createElement("div");
+    row.className =
+      "panel-row sched-hist-row" +
+      (st === "running" ? " is-running" : "") +
+      (isHighlight ? " is-highlight" : "");
+    if (rid > 0) row.dataset.runId = String(rid);
+
+    const main = document.createElement("div");
+    main.className = "panel-row-main";
+
+    const top = document.createElement("div");
+    top.className = "panel-row-top sched-hist-top";
+
+    const idEl = document.createElement("span");
+    idEl.className = "sched-hist-id";
+    idEl.textContent = rid > 0 ? t("snapAutoRunTag", rid) : t("snapAutoLegacyTag");
+    top.appendChild(idEl);
+
+    const pathEl = document.createElement("span");
+    pathEl.className = "panel-row-title sched-hist-path";
+    pathEl.textContent = item.path || "";
+    pathEl.title = item.path || "";
+    top.appendChild(pathEl);
+
+    const statusTag = document.createElement("span");
+    statusTag.className = `panel-tag ${stInfo.cls}`;
+    statusTag.textContent = stInfo.text;
+    top.appendChild(statusTag);
+
+    if (item.started_at > 0) {
+      const timeEl = document.createElement("span");
+      timeEl.className = "sched-hist-time";
+      timeEl.textContent = fmtTime(item.started_at);
+      timeEl.title = fmtAgo(item.started_at);
+      top.appendChild(timeEl);
+    }
+    main.appendChild(top);
+
+    const sub = document.createElement("div");
+    sub.className = "panel-row-sub sched-hist-sub";
+    const appendSep = () => {
+      const sep = document.createElement("span");
+      sep.className = "panel-meta-sep";
+      sep.textContent = "·";
+      sub.appendChild(sep);
+    };
+
+    const typeSpan = document.createElement("span");
+    typeSpan.textContent = _schedTriggerTypeLabel(item.trigger_type, item.trigger_kind);
+    sub.appendChild(typeSpan);
+
+    const detail = String(item.reason || item.trigger_detail || "").trim();
+    if (detail) {
+      appendSep();
+      const detailSpan = document.createElement("span");
+      detailSpan.className = "sched-hist-detail";
+      detailSpan.textContent = `${t("schedHistoryReasonLabel")}: ${detail}`;
+      detailSpan.title = detail;
+      sub.appendChild(detailSpan);
+    }
+
+    if (item.elapsed_s != null && Number.isFinite(Number(item.elapsed_s))) {
+      appendSep();
+      const elapSpan = document.createElement("span");
+      elapSpan.textContent = `${t("schedHistoryElapsedLabel")} ${fmtElapsed(item.elapsed_s)}`;
+      sub.appendChild(elapSpan);
+    }
+
+    if (st === "ok" && item.snapshot_path && item.snapshot_exists === false) {
+      appendSep();
+      const goneSpan = document.createElement("span");
+      goneSpan.className = "sched-hist-gone";
+      goneSpan.textContent = t("schedHistorySnapshotDeleted");
+      sub.appendChild(goneSpan);
+    }
+    main.appendChild(sub);
+
+    if (st === "error" && item.error) {
+      const errLine = document.createElement("div");
+      errLine.className = "sched-hist-err";
+      errLine.textContent = String(item.error);
+      errLine.title = String(item.error);
+      main.appendChild(errLine);
+    }
+    row.appendChild(main);
+
+    const acts = document.createElement("div");
+    acts.className = "panel-row-acts";
+    if (st === "running") {
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "btn-danger compact sched-stop-btn";
+      const isStopping = _schedStoppingKeys.has(`${rid}|${item.task_id || ""}`);
+      stopBtn.disabled = isStopping;
+      stopBtn.textContent = t(isStopping ? "schedStoppingBtn" : "schedStopScanBtn");
+      stopBtn.onclick = () => stopScheduleRun(rid, item.task_id || "", stopBtn);
+      acts.appendChild(stopBtn);
+    } else if (st === "ok" && item.snapshot_path && item.snapshot_exists !== false) {
+      const locBtn = document.createElement("button");
+      locBtn.type = "button";
+      locBtn.className = "btn-ghost compact";
+      locBtn.textContent = t("schedHistoryLocateSnapshot");
+      locBtn.onclick = async () => {
+        closeScheduleDialog();
+        if (typeof locateSnapshotInList === "function") {
+          const found = await locateSnapshotInList(item.snapshot_path);
+          if (!found) toastWarn(t("schedHistorySnapshotDeleted"));
+        } else if (typeof flashSnapshot === "function") {
+          flashSnapshot(item.snapshot_path, 3000);
+        }
+      };
+      acts.appendChild(locBtn);
+    }
+    if (acts.childElementCount > 0) {
+      row.appendChild(acts);
+    }
+    list.appendChild(row);
+    if (isHighlight) highlightEl = row;
+  }
+
+  if (highlightEl && (!opts || opts.scrollHighlight !== false)) {
+    requestAnimationFrame(() => {
+      try {
+        highlightEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      } catch (_) {
+        try { highlightEl.scrollIntoView(); } catch (_2) {}
+      }
+    });
+  }
+}
+
+async function loadScheduleHistory(opts) {
+  if (!state.api || typeof state.api.list_schedule_history !== "function") {
+    renderScheduleHistory(opts);
+    return;
+  }
+  const reqSeq = ++_schedHistoryReqSeq;
+  const highlightRunId = Number(opts && opts.highlightRunId) || 0;
+  const quiet = !!(opts && opts.quiet);
+  try {
+    const res = await state.api.list_schedule_history(100);
+    if (reqSeq !== _schedHistoryReqSeq) return;
+    if (res && !res.error) {
+      _scheduleHistory = Array.isArray(res.items) ? res.items : [];
+      _scheduleHistoryTotal = Number.isFinite(Number(res.total))
+        ? Number(res.total)
+        : _scheduleHistory.length;
+      if (Array.isArray(res.running_runs)) {
+        _syncScheduleRunningToGlobal(res.running_runs);
+        renderSchedules();
+      }
+    }
+    renderScheduleHistory({ scrollHighlight: highlightRunId > 0 });
+    if (highlightRunId > 0 && !quiet) {
+      const hit = _scheduleHistory.some((x) => Number(x && x.run_id) === highlightRunId);
+      if (!hit) {
+        toastWarn(t("schedHistoryRunNotFound", highlightRunId));
+      }
+    }
+  } catch (e) {
+    if (!quiet) toast(String(e), true);
+  }
+}
+
+async function clearScheduleHistory() {
+  if (!state.api || typeof state.api.clear_schedule_history !== "function") return;
+  const ok = await showConfirmDialog({
+    title: t("schedHistoryClearTitle"),
+    message: t("schedHistoryClearConfirm"),
+    okText: t("schedHistoryClear"),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await state.api.clear_schedule_history();
+    if (res && res.error) {
+      toast(res.error, true);
+      return;
+    }
+    const cleared = Number((res && res.cleared) || 0);
+    _scheduleHistory = Array.isArray(res && res.items) ? res.items : [];
+    _scheduleHistoryTotal = _scheduleHistory.length;
+    _schedHighlightRunId = 0;
+    renderScheduleHistory({ scrollHighlight: false });
+    toast(t("schedHistoryCleared", cleared));
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+let _schedPanelRefreshTimer = null;
+
+function refreshSchedulePanelState(eventOrPayload, maybePayload) {
+  const ev = typeof eventOrPayload === "string" ? eventOrPayload : "";
+  const payload =
+    typeof eventOrPayload === "string"
+      ? (maybePayload && typeof maybePayload === "object" ? maybePayload : {})
+      : (eventOrPayload && typeof eventOrPayload === "object" ? eventOrPayload : {});
+  if (Array.isArray(payload.running_runs)) {
+    _syncScheduleRunningToGlobal(payload.running_runs);
+  } else if (Array.isArray(payload.running_schedule_runs)) {
+    _syncScheduleRunningToGlobal(payload.running_schedule_runs);
+  } else if (typeof state === "object" && state && Array.isArray(state._runningScheduleRuns)) {
+    _scheduleRunningRuns = state._runningScheduleRuns.slice();
+  }
+  if (!_isSchedulePaneVisible()) return;
+  renderSchedules();
+  const needHistory =
+    _schedActiveTab === "history" ||
+    payload.action === "finished" ||
+    ev === "scan-done" ||
+    ev === "scan-cancelled" ||
+    ev === "scan-error" ||
+    ev === "schedule-run-updated";
+  if (_schedPanelRefreshTimer) clearTimeout(_schedPanelRefreshTimer);
+  _schedPanelRefreshTimer = setTimeout(() => {
+    _schedPanelRefreshTimer = null;
+    if (!_isSchedulePaneVisible()) return;
+    loadSchedules();
+    if (needHistory) loadScheduleHistory({ quiet: true });
+  }, 120);
+}
+
+if (typeof window !== "undefined") {
+  window.openScheduleDialog = openScheduleDialog;
+  window.openScheduleHistory = openScheduleHistory;
+  window.switchScheduleTab = switchScheduleTab;
+  window.renderScheduleHistory = renderScheduleHistory;
+  window.refreshSchedulePanelState = refreshSchedulePanelState;
+  window.stopScheduleRun = stopScheduleRun;
+}
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", _wireScheduleDialogExtra);
+  } else {
+    _wireScheduleDialogExtra();
+  }
+}
+
+async function browseScheduleRoot() {
+  if (!state.api || typeof state.api.choose_folder !== "function") return;
+  const input = $("#schedRootInput");
+  const cur = input ? String(input.value || "").trim() : "";
+  const res = await state.api.choose_folder(cur ? { initialPath: cur } : {});
+  if (res && res.path) {
+    if (input) input.value = res.path;
+    showScheduleFormError("");
+  }
+}
+
+async function saveScheduleForm() {
+  const root = String(($("#schedRootInput") || {}).value || "").trim();
+  const checked = document.querySelector('input[name="schedKindRadio"]:checked');
+  const kind = checked ? checked.value : "time";
+  const payload = { root, kind };
+  if (kind === "time") {
+    const mode = ($("#schedModeSel") || {}).value || "daily";
+    payload.mode = mode;
+    if (mode === "interval") {
+      const unit = ($("#schedUnitSel") || {}).value || "hour";
+      const rawVal = String(($("#schedHoursInput") || {}).value ?? "").trim();
+      const numVal = rawVal === "" ? "" : Number(rawVal);
+      payload.interval_unit = unit;
+      payload.interval_value = numVal;
+      if (unit === "hour") payload.hours = numVal;
+    } else {
+      const rawTime = String(($("#schedTimeInput") || {}).value || "").trim();
+      const hm = rawTime.split(":");
+      payload.hour = hm.length >= 2 && hm[0] !== "" ? parseInt(hm[0], 10) : -1;
+      payload.minute = hm.length >= 2 && hm[1] !== "" ? parseInt(hm[1], 10) : -1;
+      if (mode === "weekly") {
+        const rawWd = String(($("#schedWeekdaySel") || {}).value ?? "").trim();
+        payload.weekday = rawWd === "" ? -1 : Number(rawWd);
+      }
+    }
+  } else {
+    const rawGb = String(($("#schedThresholdInput") || {}).value ?? "").trim();
+    payload.threshold_gb = rawGb === "" ? "" : Number(rawGb);
+  }
+
+  const res = _schedEditingId
+    ? await state.api.update_schedule(_schedEditingId, payload)
+    : await state.api.add_schedule(payload);
+  if (res && res.error) {
+    showScheduleFormError(res.error);
+    return;
+  }
+  if (res && Array.isArray(res.rules)) {
+    _scheduleRules = res.rules;
+  }
+  if (res && Array.isArray(res.running_runs)) {
+    _syncScheduleRunningToGlobal(res.running_runs);
+  }
+  closeScheduleForm();
+  renderSchedules();
+  toast(t("schedSaved"));
 }

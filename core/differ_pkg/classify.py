@@ -49,12 +49,8 @@ def _max_entry_id(conn: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
-def _path_from_parent(dir_paths: list[str], pid: int, name: str) -> str:
-    """由父目录路径拼出当前条目相对路径；根直接子项即名字。"""
-    if pid < 1:
-        return name
-    parent_path = dir_paths[pid]
-    return name if not parent_path else parent_path + os.sep + name
+# 标记断链或成环目录的哨兵，与「尚未访问 (None)」和「合法根路径 ("")」严格区分。
+_BROKEN_DIR = object()
 
 
 def _basis_value(size, actual, source: str) -> int:
@@ -75,6 +71,56 @@ def _size_cols_sql(conn: sqlite3.Connection) -> str:
     return "size, NULL AS actual_size"
 
 
+def _resolve_deferred_dir_path(
+    did: int,
+    dir_paths: list[object],
+    def_dirs: dict[int, tuple[int, str]],
+) -> str | None:
+    """对编号倒置（子 ID 小于父 ID）的快照按需沿父链溯源并缓存目录路径。
+
+    断链（父缺失/父非目录）或成环（自环/互环）返回 ``None`` 并将链上节点
+    标记为 ``_BROKEN_DIR``，与同包其它路径溯源一致，避免孤儿伪装为顶层路径
+    覆盖合法条目。
+    """
+    n = len(dir_paths) - 1
+    if did < 1 or did > n:
+        return None
+    cached = dir_paths[did]
+    if isinstance(cached, str):
+        return cached
+    if cached is _BROKEN_DIR:
+        return None
+    chain: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    cur = did
+    base: str | None = None
+    while 1 <= cur <= n:
+        hit = dir_paths[cur]
+        if isinstance(hit, str):
+            base = hit
+            break
+        if hit is _BROKEN_DIR or cur in seen:
+            base = None
+            break
+        info = def_dirs.get(cur)
+        if info is None:
+            base = None
+            break
+        seen.add(cur)
+        p_id, nm = info
+        chain.append((cur, nm))
+        cur = p_id
+    if base is None:
+        for node_id, _nm in chain:
+            dir_paths[node_id] = _BROKEN_DIR
+        return None
+    sep = os.sep
+    for node_id, nm in reversed(chain):
+        base = nm if not base else base + sep + nm
+        dir_paths[node_id] = base
+    return base
+
+
 def _read_side_path_ids(
     conn: sqlite3.Connection, source: str = "logical"
 ) -> tuple[array, dict[str, int], array]:
@@ -83,9 +129,9 @@ def _read_side_path_ids(
     大小按 ``source`` 指定的口径取，与界面显示、节点差值共用同一规则，
     否则「内含变大/变小」筛选会和用户看到的数值方向对不上。
 
-    父行 id 恒小于子行 id，因此按 ``ORDER BY id`` 顺序拼路径即可，无需在
-    内存里再建 children 邻接表。``dir_paths`` 只保留目录路径，文件路径进入
-    ``path_ids`` 后立即释放。
+    正常快照满足父行 id < 子行 id，按 ``ORDER BY id`` 一遍即可 O(1) 拼出路径；
+    若遇历史或异常快照出现子行 id 小于父行 id，则将未就绪条目暂存并在扫表后
+    按需沿父链回溯补齐，彻底不依赖编号单调假设；断链或成环的损坏孤儿项直接放弃。
 
     大小单独放定长数组，而不是和 id 打包进字典的值：字典值保持纯整数时，
     每条省下一个容器对象与两个整数对象的开销，百万条量级实测内存少八成、
@@ -94,19 +140,46 @@ def _read_side_path_ids(
     n = _max_entry_id(conn)
     parents = array("q", [-1]) * (n + 1)
     sizes = array("q", [0]) * (n + 1)
-    dir_paths: list[str] = [""] * (n + 1)
+    dir_paths: list[object] = [None] * (n + 1)
     path_ids: dict[str, int] = {}
+    deferred: list[tuple[int, int, str, int]] = []
+    sep = os.sep
     cur = conn.execute(
         f"SELECT id, parent_id, name, is_dir, {_size_cols_sql(conn)}"
         " FROM entries ORDER BY id"
     )
     for eid, pid, name, is_dir, size, actual in cur:
-        parents[eid] = -1 if pid is None else pid
-        path = _path_from_parent(dir_paths, parents[eid], name)
-        path_ids[path] = eid
+        p = -1 if pid is None else pid
+        parents[eid] = p
         sizes[eid] = _basis_value(size, actual, source)
-        if is_dir:
-            dir_paths[eid] = path
+        if p < 1:
+            path = name
+            path_ids[path] = eid
+            if is_dir:
+                dir_paths[eid] = path
+        else:
+            pp = dir_paths[p] if p <= n else None
+            if isinstance(pp, str):
+                path = name if not pp else pp + sep + name
+                path_ids[path] = eid
+                if is_dir:
+                    dir_paths[eid] = path
+            else:
+                deferred.append((eid, p, name, is_dir))
+    if deferred:
+        def_dirs: dict[int, tuple[int, str]] = {
+            eid: (p, name) for eid, p, name, is_dir in deferred if is_dir
+        }
+        for eid, p, name, is_dir in deferred:
+            pp = _resolve_deferred_dir_path(p, dir_paths, def_dirs)
+            if pp is None:
+                if is_dir:
+                    dir_paths[eid] = _BROKEN_DIR
+                continue
+            path = name if not pp else pp + sep + name
+            path_ids[path] = eid
+            if is_dir:
+                dir_paths[eid] = path
     return parents, path_ids, sizes
 
 
@@ -121,31 +194,65 @@ def _read_side_changes(
     新增条目指路径不在旧侧；共同存在的路径从 ``old_path_ids`` 中移除，
     调用方剩下的键就是已删除条目。变大/变小按两侧同路径条目的字节数相减
     判定，只对两侧都存在的条目成立——单侧存在的条目已归入新增或删除。
+    支持编号非单调（子 id 小于父 id）的快照，并自动忽略断链/成环损坏孤儿项。
     """
     n = _max_entry_id(conn)
     parents = array("q", [-1]) * (n + 1)
-    dir_paths: list[str] = [""] * (n + 1)
+    dir_paths: list[object] = [None] * (n + 1)
     added_ids: list[int] = []
     grew_ids: list[int] = []
     shrank_ids: list[int] = []
+    deferred: list[tuple[int, int, str, int, int]] = []
+    sep = os.sep
     cur = conn.execute(
         f"SELECT id, parent_id, name, is_dir, {_size_cols_sql(conn)}"
         " FROM entries ORDER BY id"
     )
     for eid, pid, name, is_dir, size, actual in cur:
-        parents[eid] = -1 if pid is None else pid
-        path = _path_from_parent(dir_paths, parents[eid], name)
+        p = -1 if pid is None else pid
+        parents[eid] = p
+        val = _basis_value(size, actual, source)
+        if p < 1:
+            path = name
+        else:
+            pp = dir_paths[p] if p <= n else None
+            if not isinstance(pp, str):
+                deferred.append((eid, p, name, is_dir, val))
+                continue
+            path = name if not pp else pp + sep + name
         old_id = old_path_ids.pop(path, None)
         if old_id is None:
             added_ids.append(eid)
         else:
-            diff = _basis_value(size, actual, source) - old_sizes[old_id]
+            diff = val - old_sizes[old_id]
             if diff > 0:
                 grew_ids.append(eid)
             elif diff < 0:
                 shrank_ids.append(eid)
         if is_dir:
             dir_paths[eid] = path
+    if deferred:
+        def_dirs: dict[int, tuple[int, str]] = {
+            eid: (p, name) for eid, p, name, is_dir, _val in deferred if is_dir
+        }
+        for eid, p, name, is_dir, val in deferred:
+            pp = _resolve_deferred_dir_path(p, dir_paths, def_dirs)
+            if pp is None:
+                if is_dir:
+                    dir_paths[eid] = _BROKEN_DIR
+                continue
+            path = name if not pp else pp + sep + name
+            old_id = old_path_ids.pop(path, None)
+            if old_id is None:
+                added_ids.append(eid)
+            else:
+                diff = val - old_sizes[old_id]
+                if diff > 0:
+                    grew_ids.append(eid)
+                elif diff < 0:
+                    shrank_ids.append(eid)
+            if is_dir:
+                dir_paths[eid] = path
     return parents, added_ids, grew_ids, shrank_ids
 
 

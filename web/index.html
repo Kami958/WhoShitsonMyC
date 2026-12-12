@@ -29,7 +29,7 @@
       try { localStorage.setItem("theme", theme); } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="style.css?v=1.2.0.1" />
+  <link rel="stylesheet" href="style.css?v=1.2.5" />
 </head>
 <body>
   <div class="layout">
@@ -37,8 +37,6 @@
     <aside class="sidebar" id="sidebar">
       <div class="side-head">
         <button id="newScanBtn" class="btn-primary" data-i18n="newScan">＋ 新建扫描</button>
-        <!-- 磁盘清理入口暂不接入：隐藏按钮，逻辑见 web/js/ai.js 中 disk cleanup 段 -->
-        <button id="diskCleanupBtn" class="btn-plain side-disk-cleanup hidden" type="button" hidden data-module="ai" data-i18n="diskCleanupBtn" data-i18n-title="diskCleanupTitle" title="基于快照或目录做 AI 清理分析" aria-hidden="true">🧹 AI 清理</button>
       </div>
       <div class="side-section">
         <div class="side-group">
@@ -61,7 +59,38 @@
           </button>
         </div>
         <div id="snapSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="snapSortMenuBtn"></div>
-        <div id="snapshotList" class="snapshot-list"></div>
+        <div id="snapshotList" class="snapshot-list">
+          <div id="bootSkeleton" class="snap-skeleton-list" aria-hidden="true" inert>
+            <div class="snap snap-skeleton">
+              <div class="snap-skel-row"><span class="snap-skel-bar is-title" style="width:42%"></span><span class="snap-skel-bar is-tag"></span></div>
+              <div class="snap-skel-bar is-note" style="width:36%"></div>
+              <div class="snap-skel-bar is-sub" style="width:66%"></div>
+              <div class="snap-skel-bar is-meta" style="width:84%"></div>
+              <div class="snap-skel-acts"><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span></div>
+            </div>
+            <div class="snap snap-skeleton">
+              <div class="snap-skel-row"><span class="snap-skel-bar is-title" style="width:54%"></span><span class="snap-skel-bar is-tag"></span></div>
+              <div class="snap-skel-bar is-note" style="width:48%"></div>
+              <div class="snap-skel-bar is-sub" style="width:60%"></div>
+              <div class="snap-skel-bar is-meta" style="width:78%"></div>
+              <div class="snap-skel-acts"><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span></div>
+            </div>
+            <div class="snap snap-skeleton">
+              <div class="snap-skel-row"><span class="snap-skel-bar is-title" style="width:34%"></span><span class="snap-skel-bar is-tag"></span></div>
+              <div class="snap-skel-bar is-note" style="width:40%"></div>
+              <div class="snap-skel-bar is-sub" style="width:70%"></div>
+              <div class="snap-skel-bar is-meta" style="width:82%"></div>
+              <div class="snap-skel-acts"><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span></div>
+            </div>
+            <div class="snap snap-skeleton">
+              <div class="snap-skel-row"><span class="snap-skel-bar is-title" style="width:48%"></span><span class="snap-skel-bar is-tag"></span></div>
+              <div class="snap-skel-bar is-note" style="width:32%"></div>
+              <div class="snap-skel-bar is-sub" style="width:64%"></div>
+              <div class="snap-skel-bar is-meta" style="width:76%"></div>
+              <div class="snap-skel-acts"><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span><span class="snap-skel-bar is-act"></span></div>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="side-foot">
         <div class="snap-tools" role="toolbar" data-i18n-title="snapToolsTitle" title="快照目录与导入">
@@ -82,10 +111,28 @@
             </svg>
           </button>
         </div>
-        <button id="settingsBtn" class="btn-plain settings-side-btn" data-i18n-title="settingsTitle" title="扫描与应用选项">
-          <span class="settings-side-icon" aria-hidden="true">⚙</span>
-          <span class="settings-side-label" data-i18n="settings">设置</span>
-        </button>
+        <div class="side-action-row">
+          <button id="settingsBtn" class="btn-plain settings-side-btn is-icon-only" type="button" data-i18n-title="settingsTitle" data-i18n-aria-label="settings" title="扫描与应用选项" aria-label="设置">
+            <svg class="settings-side-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button id="scheduleBtn" class="btn-plain settings-side-btn is-icon-only" type="button" data-i18n-title="scheduleBtnTitle" data-i18n-aria-label="scheduleBtn" title="管理自动扫描任务" aria-label="定时">
+            <svg class="settings-side-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9.5 2h5M12 2v3.5M18 7.5l1.5-1.5"/>
+              <circle cx="12" cy="13.5" r="8"/>
+              <path d="M12 13.5l3-3"/>
+            </svg>
+          </button>
+          <button id="dirWatchBtn" class="btn-plain settings-side-btn is-icon-only" type="button" data-i18n-title="dirWatchBtnTitle" data-i18n-aria-label="dirWatchBtn" title="后台目录监控与写入进程追踪" aria-label="目录监控">
+            <svg class="settings-side-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+              <path d="M6.5 13.5h2.5l1.5-3.2 2.4 5.4 1.6-2.2h3"/>
+            </svg>
+            <span id="dirWatchBtnDot" class="side-watch-dot hidden" aria-hidden="true"></span>
+          </button>
+        </div>
         <div class="foot-btns">
           <button id="langToggle" class="btn-plain" data-i18n-title="langTitle" title="切换语言 / Switch language">中 / EN</button>
           <button id="themeToggle" class="btn-plain" data-i18n-title="themeTitle" title="切换暗色/浅色">🌙 主题</button>
@@ -120,7 +167,6 @@
           <span class="caret">▾</span>
         </div>
         <button id="compareBtn" class="btn-primary compact compare-btn" data-i18n="compare" disabled>对比</button>
-<!--        <button id="clearPickBtn" class="btn-plain" title="清空基准与当前的选择" disabled>清空</button>-->
         <button id="clearPickBtn" class="btn-primary compact compare-btn" data-i18n="clearPick" data-i18n-title="clearPickTitle" title="清空基准与当前的选择" disabled>清空</button>
         <button id="toolRailToggle" class="tool-rail-toggle" type="button" aria-expanded="false" aria-controls="toolPanel">
           <span class="tool-rail-chevron" aria-hidden="true"></span>
@@ -217,6 +263,10 @@
               <input id="searchExactChk" type="checkbox" />
               <span data-i18n="treeSearchExact">严格匹配</span>
             </label>
+            <label id="searchUnchangedOpt" class="search-opt" title="">
+              <input id="searchUnchangedChk" type="checkbox" />
+              <span data-i18n="treeSearchIncludeUnchanged">显示无变化内容</span>
+            </label>
           </div>
           <button id="searchSortBtn" class="btn-plain search-tool-btn" type="button"
                   data-i18n-title="treeSearchSortTitle" title="搜索结果排序" aria-haspopup="menu" aria-expanded="false">
@@ -231,6 +281,7 @@
         <div id="searchList" class="search-list"></div>
         <div id="searchMoreWrap" class="search-more-wrap hidden">
           <button id="searchMoreBtn" class="btn-plain search-more-btn" type="button" data-i18n="treeSearchMore">加载更多</button>
+          <span id="searchMoreHint" class="search-more-hint hidden" role="status" aria-live="polite"></span>
         </div>
         <div id="searchPanelResizer" class="search-panel-resizer" role="separator" aria-orientation="horizontal" data-i18n-title="searchPanelResizeTitle" title="拖动调整搜索结果高度"></div>
       </div>
@@ -252,7 +303,7 @@
       <button id="toastClearBtn" class="toast-clear hidden" type="button" data-i18n="toastClearAll" data-i18n-title="toastClearAll" aria-label="清除全部提示" title="清除全部">清除全部</button>
     </main>
 
-    <!-- 右侧工具栏：待删除（常驻）+ AI（有模块时页签切换） -->
+    <!-- 右侧工具栏：目录迁移与待删除 -->
     <div id="toolDock" class="tool-dock">
       <div id="toolPanelResizer" class="tool-panel-resizer hidden" role="separator" aria-orientation="vertical" data-i18n-title="toolPanelResizeTitle" title="拖动可调整右侧栏宽度，会挤压中间对比区域"></div>
       <aside id="toolPanel" class="tool-panel hidden" aria-label="tools">
@@ -260,36 +311,71 @@
           <div class="tool-tabs" role="tablist">
             <button type="button" class="tool-tab active" role="tab" aria-selected="true" data-tool-tab="link" data-i18n="linkTab">目录迁移</button>
             <button type="button" class="tool-tab" role="tab" aria-selected="false" data-tool-tab="pending" data-i18n="pendingTab">待删除</button>
-            <button type="button" class="tool-tab module-off" role="tab" aria-selected="false" data-tool-tab="ai" data-module="ai" data-i18n="aiPanelTitle">问 AI（实验）</button>
           </div>
           <button id="toolCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="toolClose" title="关闭">✕</button>
         </div>
         <div class="tool-pane active" data-tool-pane="pending" role="tabpanel">
-          <div class="pending-toolbar">
-            <button id="pendingSortBtn" class="btn-plain summary-icon-btn" type="button"
-                    data-i18n-title="pendingSortTitle" title="待删除排序" aria-haspopup="menu" aria-expanded="false">
-              <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-                <path fill="currentColor" d="M2 3.25h8.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h6a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h3.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5z"/>
-                <path fill="currentColor" d="M12.25 2.5a.75.75 0 0 1 .75.75v7.19l1.22-1.22a.75.75 0 1 1 1.06 1.06l-2.5 2.5a.75.75 0 0 1-1.06 0l-2.5-2.5a.75.75 0 0 1 1.06-1.06l1.22 1.22V3.25a.75.75 0 0 1 .75-.75z"/>
-              </svg>
+          <div id="pendingTabsBar" class="link-tabs-bar" role="tablist" aria-label="待删除视图">
+            <button id="pendingViewListBtn" class="link-view-tab active" type="button" role="tab" aria-selected="true" data-i18n="pendingViewQueue">待删除列表</button>
+            <button id="pendingViewHistoryBtn" class="link-view-tab" type="button" role="tab" aria-selected="false">
+              <span data-i18n="pendingViewHistory">删除日志</span>
+              <span id="pendingHistoryCount" class="link-history-count"></span>
             </button>
           </div>
-          <div id="pendingSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="pendingSortBtn"></div>
-          <p id="pendingEmpty" class="pending-empty" data-i18n="pendingEmpty">暂无待删除项，可在对比树右键添加</p>
-          <div id="pendingList" class="pending-list" aria-live="polite"></div>
-          <div class="pending-foot">
-            <div id="pendingProgress" class="pending-progress hidden" role="status" aria-live="polite">
-              <div class="pending-progress-bar"><i id="pendingProgressFill" style="width:0%"></i></div>
-              <div id="pendingProgressText" class="pending-progress-text"></div>
+          <div id="pendingQueueView" class="link-view">
+            <div class="pending-toolbar">
+              <button id="pendingSortBtn" class="btn-plain summary-icon-btn" type="button"
+                      data-i18n-title="pendingSortTitle" title="待删除排序" aria-haspopup="menu" aria-expanded="false">
+                <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                  <path fill="currentColor" d="M2 3.25h8.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h6a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h3.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5z"/>
+                  <path fill="currentColor" d="M12.25 2.5a.75.75 0 0 1 .75.75v7.19l1.22-1.22a.75.75 0 1 1 1.06 1.06l-2.5 2.5a.75.75 0 0 1-1.06 0l-2.5-2.5a.75.75 0 0 1 1.06-1.06l1.22 1.22V3.25a.75.75 0 0 1 .75-.75z"/>
+                </svg>
+              </button>
             </div>
-            <label class="pending-permanent-row" for="pendingPermanentChk">
-              <input id="pendingPermanentChk" type="checkbox" />
-              <span data-i18n="pendingPermanent">彻底删除</span>
-            </label>
-            <div class="pending-foot-actions">
-              <button id="pendingClearBtn" class="btn-plain compact" type="button" data-i18n="pendingClear">清空</button>
-              <button id="pendingExecuteBtn" class="btn-danger compact" type="button" data-i18n="pendingExecute">执行删除</button>
+            <div id="pendingSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="pendingSortBtn"></div>
+            <p id="pendingEmpty" class="pending-empty" data-i18n="pendingEmpty">暂无待删除项，可在对比树右键添加</p>
+            <div id="pendingList" class="pending-list" aria-live="polite"></div>
+            <div class="pending-foot">
+              <div id="pendingProgress" class="pending-progress hidden" role="status" aria-live="polite">
+                <div class="pending-progress-bar"><i id="pendingProgressFill" style="width:0%"></i></div>
+                <div id="pendingProgressText" class="pending-progress-text"></div>
+              </div>
+              <label class="pending-permanent-row" for="pendingPermanentChk">
+                <input id="pendingPermanentChk" type="checkbox" />
+                <span data-i18n="pendingPermanent">彻底删除</span>
+              </label>
+              <div class="pending-foot-actions">
+                <button id="pendingRescanBtn" class="btn-ghost compact hidden" type="button" data-i18n="pendingRescanCurrent">重新扫描当前路径</button>
+                <button id="pendingClearBtn" class="btn-plain compact" type="button" data-i18n="pendingClear">清空</button>
+                <button id="pendingExecuteBtn" class="btn-danger compact" type="button" data-i18n="pendingExecute">执行删除</button>
+              </div>
             </div>
+          </div>
+          <div id="pendingHistoryView" class="link-view hidden">
+            <div class="link-history-filter" role="group" aria-label="删除日志筛选">
+              <select id="pendingHistoryFilterSel" class="sort-sel link-history-op-sel" aria-label="删除日志筛选">
+                <option value="all" data-i18n="deleteHistoryFilterAll">全部记录</option>
+                <option value="ok" data-i18n="deleteHistoryFilterOk">已删除</option>
+                <option value="failed" data-i18n="deleteHistoryFilterFailed">失败</option>
+                <option value="recycle" data-i18n="deleteHistoryFilterRecycle">移入回收站</option>
+                <option value="permanent" data-i18n="deleteHistoryFilterPermanent">彻底删除</option>
+                <option value="cli" data-i18n="deleteHistoryFilterCli">CLI 触发</option>
+                <option value="gui" data-i18n="deleteHistoryFilterGui">界面触发</option>
+              </select>
+              <button id="pendingHistoryOpenDirBtn" class="btn-ghost compact" type="button" data-i18n="deleteHistoryOpenDirLabel" data-i18n-title="deleteHistoryOpenDirTitle" title="打开数据文件夹查看 delete_history.json">日志目录</button>
+              <button id="pendingHistoryClearBtn" class="btn-plain compact link-history-clear-btn" type="button" data-i18n="deleteHistoryClear">清空</button>
+            </div>
+            <div class="link-history-search-wrap">
+              <svg class="link-history-search-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path fill="currentColor" d="M6.5 2a4.5 4.5 0 1 0 2.83 8.04l2.82 2.81a.75.75 0 1 0 1.06-1.06l-2.81-2.82A4.5 4.5 0 0 0 6.5 2zm-3 4.5a3 3 0 1 1 6 0 3 3 0 0 1-6 0z"/>
+              </svg>
+              <input id="pendingHistorySearchInput" class="link-history-search" type="text" autocomplete="off"
+                     spellcheck="false" data-i18n-placeholder="linkHistorySearchPlaceholder" placeholder="搜索路径" />
+              <button id="pendingHistorySearchClear" class="btn-plain link-history-search-clear hidden" type="button"
+                      data-i18n-title="linkHistorySearchClearTitle" title="清除搜索">×</button>
+            </div>
+            <p id="pendingHistoryEmpty" class="link-history-empty hidden" data-i18n="deleteHistoryEmpty">暂无删除日志</p>
+            <div id="pendingHistoryList" class="link-history-list hidden" aria-live="polite"></div>
           </div>
         </div>
         <div id="linkPanel" class="tool-pane hidden" data-tool-pane="link" role="tabpanel" aria-label="Links">
@@ -306,17 +392,46 @@
             </button>
           </div>
 
+          <!-- 还原 / 删除备份进度：钉在页签正下方，无论列表多长都第一时间可见 -->
+          <div id="restoreProgress" class="restore-progress hidden">
+            <div class="restore-progress-bar"><i id="restoreProgressFill" style="width:0%"></i></div>
+            <div class="restore-progress-line">
+              <span id="restoreProgressText" class="restore-progress-text"></span>
+              <button id="restoreCancelBtn" class="btn-plain compact" type="button" data-i18n="cancel">取消</button>
+            </div>
+          </div>
+
+          <!-- [删除备份 / 删除旧迁移]：顶部醒目动态状态条，实时显示操作类型、已删项数与目标路径 -->
+          <div id="delBackupProgress" class="restore-progress del-backup-progress hidden" role="status" aria-live="polite">
+            <div class="del-backup-head">
+              <span class="del-backup-spinner" aria-hidden="true"></span>
+              <span id="delBackupProgressTitle" class="del-backup-title"></span>
+              <span id="delBackupProgressText" class="del-backup-count"></span>
+            </div>
+            <div class="del-backup-bar" aria-hidden="true"><i></i></div>
+            <div id="delBackupProgressPath" class="del-backup-path"></div>
+          </div>
+
           <!-- 迁移列表视图 -->
           <div id="linkListView" class="link-view">
             <div class="link-list-actions">
               <button id="linkNewBtn" class="btn-primary compact" type="button" data-i18n="linkNew">新建迁移</button>
               <button id="linkFindBtn" class="btn-ghost" type="button" data-i18n="linkFind">反查链接</button>
               <button id="linkImportBtn" class="btn-ghost" type="button" data-i18n="linkImport">导入迁移</button>
-              <button id="linkRefreshBtn" class="btn-plain summary-icon-btn" type="button" data-i18n-title="linkRefreshTitle" title="刷新链接列表">
-                <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-                  <path fill="currentColor" d="M8 2.5a5.5 5.5 0 1 0 5.27 7.02h-1.54A4 4 0 1 1 8 4v2.5l3.5-3L8 .5V2.5z"/>
-                </svg>
-              </button>
+              <span class="link-list-action-icons">
+                <button id="linkListSortBtn" class="btn-plain summary-icon-btn" type="button"
+                        data-i18n-title="linkListSortTitle" title="排序" aria-haspopup="menu" aria-expanded="false">
+                  <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path fill="currentColor" d="M2 3.25h8.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h6a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h3.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5z"/>
+                    <path fill="currentColor" d="M12.25 2.5a.75.75 0 0 1 .75.75v7.19l1.22-1.22a.75.75 0 1 1 1.06 1.06l-2.5 2.5a.75.75 0 0 1-1.06 0l-2.5-2.5a.75.75 0 0 1 1.06-1.06l1.22 1.22V3.25a.75.75 0 0 1 .75-.75z"/>
+                  </svg>
+                </button>
+                <button id="linkRefreshBtn" class="btn-plain summary-icon-btn" type="button" data-i18n-title="linkRefreshTitle" title="刷新链接列表">
+                  <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path fill="currentColor" d="M8 2.5a5.5 5.5 0 1 0 5.27 7.02h-1.54A4 4 0 1 1 8 4v2.5l3.5-3L8 .5V2.5z"/>
+                  </svg>
+                </button>
+              </span>
             </div>
 
             <div class="link-list-tools">
@@ -329,13 +444,6 @@
                 <button id="linkListSearchClear" class="btn-plain link-list-search-clear hidden" type="button"
                         data-i18n-title="linkListSearchClearTitle" title="清除搜索">×</button>
               </div>
-              <button id="linkListSortBtn" class="btn-plain summary-icon-btn" type="button"
-                      data-i18n-title="linkListSortTitle" title="排序" aria-haspopup="menu" aria-expanded="false">
-                <svg class="summary-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-                  <path fill="currentColor" d="M2 3.25h8.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h6a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5zm0 4h3.5a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5z"/>
-                  <path fill="currentColor" d="M12.25 2.5a.75.75 0 0 1 .75.75v7.19l1.22-1.22a.75.75 0 1 1 1.06 1.06l-2.5 2.5a.75.75 0 0 1-1.06 0l-2.5-2.5a.75.75 0 0 1 1.06-1.06l1.22 1.22V3.25a.75.75 0 0 1 .75-.75z"/>
-                </svg>
-              </button>
             </div>
             <div id="linkListSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="linkListSortBtn"></div>
             <p id="linkEmpty" class="link-empty hidden" data-i18n="linkEmpty">还没有迁移过的目录链接</p>
@@ -377,19 +485,6 @@
             </div>
             <p id="linkHistoryEmpty" class="link-history-empty hidden" data-i18n="linkHistoryEmpty">暂无迁移记录</p>
             <div id="linkHistoryList" class="link-history-list hidden" aria-live="polite"></div>
-          </div>
-
-          <div id="restoreProgress" class="restore-progress hidden">
-            <div class="restore-progress-bar"><i id="restoreProgressFill" style="width:0%"></i></div>
-            <div class="restore-progress-line">
-              <span id="restoreProgressText" class="restore-progress-text"></span>
-              <button id="restoreCancelBtn" class="btn-plain compact" type="button" data-i18n="cancel">取消</button>
-            </div>
-          </div>
-
-          <!-- [删除备份]：删的是整棵备份树，事前不知道总数，因此只报进度文字、不放进度条 -->
-          <div id="delBackupProgress" class="restore-progress hidden" role="status" aria-live="polite">
-            <span id="delBackupProgressText" class="restore-progress-text"></span>
           </div>
 
           <!-- 迁移表单：默认隐藏。新建时点「新建迁移」或从对比树右键进入；
@@ -436,51 +531,15 @@
               </div>
             </div>
             <div class="migrate-actions">
-              <button id="migrateBackQueueBtn" class="btn-ghost" type="button" data-i18n="queueBack">返回队列</button>
+              <button id="migrateBackQueueBtn" class="btn-ghost migrate-back-queue-btn" type="button">
+                <span data-i18n="queueBack">返回队列</span>
+                <span id="migrateBackQueueCount" class="migrate-back-queue-count"></span>
+              </button>
               <span class="migrate-actions-main">
                 <button id="migrateCancelBtn" class="btn-ghost" type="button" data-i18n="cancel">取消</button>
                 <button id="migrateEnqueueBtn" class="btn-primary compact" type="button" data-i18n="queueEnqueue">加入队列</button>
                 <button id="migrateSaveBtn" class="btn-primary compact hidden" type="button" data-i18n="queueSaveEdit">保存修改</button>
               </span>
-            </div>
-          </div>
-        </div>
-        <div id="aiPanel" class="tool-pane hidden module-off" data-tool-pane="ai" data-module="ai" role="tabpanel" aria-label="AI">
-          <div class="ai-head ai-head-in-tab">
-            <div class="ai-head-actions">
-              <button id="aiExportChatBtn" class="btn-plain compact" type="button" data-i18n="aiExportChat" data-i18n-title="aiExportChatTitle" title="导出对话">导出</button>
-              <button id="aiImportChatBtn" class="btn-plain compact" type="button" data-i18n="aiImportChat" data-i18n-title="aiImportChatTitle" title="导入对话">导入</button>
-              <button id="aiNewChatBtn" class="btn-plain compact" type="button" data-i18n="aiNewChat" data-i18n-title="aiNewChatTitle" title="清空对话">新对话</button>
-              <button id="aiPanelSettingsBtn" class="btn-plain compact" type="button" data-i18n-title="aiPanelSettingsTitle" title="AI 设置">⚙</button>
-            </div>
-          </div>
-          <p class="ai-experimental-banner" data-i18n="aiExperimentalBanner">实验功能：结果仅供参考，删除前请自行确认</p>
-          <div id="aiContextBar" class="ai-context-bar hidden">
-            <button id="aiContextChip" class="ai-context-chip" type="button" data-i18n-title="aiContextViewTitle" title="查看携带的信息">
-              <span class="ai-context-chip-tag" data-i18n="aiContextChipLabel">工具上下文</span>
-              <span id="aiContextText" class="ai-context-text"></span>
-            </button>
-            <button id="aiClearCtxBtn" class="ai-context-clear" type="button" data-i18n-title="aiClearContext" title="去掉工具上下文">✕</button>
-          </div>
-          <div id="aiCleanupContinueBar" class="ai-cleanup-continue-bar hidden">
-            <span id="aiCleanupContinueHint" class="ai-cleanup-continue-hint"></span>
-            <button id="aiCleanupContinueBtn" class="btn-plain compact" type="button" data-i18n="aiCleanupContinue">继续分析剩余</button>
-          </div>
-          <div id="aiContextDetail" class="ai-context-detail hidden" role="region" aria-label="tool context"></div>
-          <div id="aiMessages" class="ai-messages" aria-live="polite"></div>
-          <div class="ai-foot">
-            <textarea id="aiInput" class="ai-input" rows="2" data-i18n-placeholder="aiInputPlaceholder" placeholder="你可以自由提问，或在对比树里右键某项询问 AI"></textarea>
-            <div class="ai-foot-actions">
-              <div class="ai-foot-left">
-                <select id="aiPanelModelSelect" class="ai-panel-model" data-i18n-title="aiModel" title="模型" aria-label="model">
-                  <option value="" data-i18n="aiModelNone">选择模型</option>
-                </select>
-                <button id="aiPanelFetchModelsBtn" class="btn-plain compact" type="button" data-i18n="aiFetchModels" data-i18n-title="aiFetchModels" title="获取模型">获取</button>
-              </div>
-              <div class="ai-foot-right">
-                <button id="aiStopBtn" class="btn-plain compact hidden" type="button" data-i18n="aiStop">停止</button>
-                <button id="aiSendBtn" class="btn-primary compact" type="button" data-i18n="aiSend">发送</button>
-              </div>
             </div>
           </div>
         </div>
@@ -492,23 +551,54 @@
   <div id="dropdown" class="dropdown hidden"></div>
 
   <!-- 树节点右键菜单 -->
-  <div id="ctxMenu" class="ctx-menu hidden">
-    <div class="ctx-item" data-cmd="reveal" data-i18n="ctxReveal">在资源管理器中打开</div>
-    <div class="ctx-item" data-cmd="copy" data-i18n="ctxCopy">复制完整路径</div>
-    <div class="ctx-item" data-cmd="collapse" data-i18n="ctxCollapse">折叠该目录</div>
-    <div class="ctx-item" data-cmd="migrate" data-i18n="ctxMigrate">迁移目录</div>
-    <div class="ctx-item" data-cmd="link-find" data-i18n="linkFind">反查链接</div>
-    <div class="ctx-item ctx-danger" data-cmd="delete" data-i18n="ctxDelete">加入待删除</div>
-    <div class="ctx-item ctx-danger hidden" data-cmd="delete-selected" data-i18n="ctxDeleteSelected">将选中项加入待删除</div>
-    <div class="ctx-item module-off" data-cmd="ask-ai" data-module="ai" data-i18n="ctxAskAi">问 AI（实验）</div>
-    <!-- AI 清理分析：暂不接入右键菜单；恢复时去掉 hidden 并保留 data-cmd="cleanup-ai" -->
-    <div class="ctx-item module-off hidden" data-cmd="cleanup-ai" data-module="ai" data-i18n="ctxCleanupAi" hidden>AI 清理分析（实验）</div>
+  <div id="ctxMenu" class="ctx-menu hidden" role="menu">
+    <div class="ctx-item" role="menuitem" data-cmd="reveal">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M1.5 2.5A1.5 1.5 0 0 1 3 1h3.793a1.5 1.5 0 0 1 1.06.44l.707.707H13A1.5 1.5 0 0 1 14.5 3.5v1h-13v-2zm0 3h13v7A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5v-7z"/></svg>
+      <span data-i18n="ctxReveal">在资源管理器中打开</span>
+    </div>
+    <div class="ctx-item" role="menuitem" data-cmd="copy">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M5 2.5A1.5 1.5 0 0 1 6.5 1h6A1.5 1.5 0 0 1 14 2.5v8A1.5 1.5 0 0 1 12.5 12h-6A1.5 1.5 0 0 1 5 10.5v-8zm1.5 0v8h6v-8h-6zM2 5.5A1.5 1.5 0 0 1 3.5 4H4v1.5h-.5v8h6V13H11v.5A1.5 1.5 0 0 1 9.5 15h-6A1.5 1.5 0 0 1 2 13.5v-8z"/></svg>
+      <span data-i18n="ctxCopy">复制完整路径</span>
+    </div>
+    <div class="ctx-item" role="menuitem" data-cmd="collapse">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 3.22 3.47 7.75a.75.75 0 1 0 1.06 1.06L8 5.34l3.47 3.47a.75.75 0 1 0 1.06-1.06L8 3.22zm0 4.5L3.47 12.25a.75.75 0 1 0 1.06 1.06L8 9.84l3.47 3.47a.75.75 0 1 0 1.06-1.06L8 7.72z"/></svg>
+      <span data-i18n="ctxCollapse">折叠该目录</span>
+    </div>
+    <div class="ctx-divider" role="separator"></div>
+    <div class="ctx-item" role="menuitem" data-cmd="migrate">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M2.5 4.25a.75.75 0 0 1 .75-.75h7.69L9.22 1.78a.75.75 0 1 1 1.06-1.06l3 3a.75.75 0 0 1 0 1.06l-3 3a.75.75 0 1 1-1.06-1.06l1.72-1.72H3.25a.75.75 0 0 1-.75-.75zm11 7.5a.75.75 0 0 1-.75.75H5.06l1.72 1.72a.75.75 0 1 1-1.06 1.06l-3-3a.75.75 0 0 1 0-1.06l3-3a.75.75 0 1 1 1.06 1.06L5.06 11h7.69a.75.75 0 0 1 .75.75z"/></svg>
+      <span data-i18n="ctxMigrate">迁移目录</span>
+    </div>
+    <div class="ctx-item" role="menuitem" data-cmd="link-find">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6.35 11.41a3.25 3.25 0 0 1 0-4.6l1.8-1.8a3.25 3.25 0 0 1 4.6 4.6l-.88.88a.75.75 0 1 1-1.06-1.06l.88-.88a1.75 1.75 0 1 0-2.48-2.48l-1.8 1.8a1.75 1.75 0 0 0 0 2.48.75.75 0 1 1-1.06 1.06zm3.3-6.82a3.25 3.25 0 0 1 0 4.6l-1.8 1.8a3.25 3.25 0 0 1-4.6-4.6l.88-.88a.75.75 0 1 1 1.06 1.06l-.88.88a1.75 1.75 0 1 0 2.48 2.48l1.8-1.8a1.75 1.75 0 0 0 0-2.48.75.75 0 1 1 1.06-1.06z"/></svg>
+      <span data-i18n="linkFind">反查链接</span>
+    </div>
+    <div class="ctx-item" role="menuitem" data-cmd="dir-watch">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 3C4.4 3 1.46 5.36.5 8c.96 2.64 3.9 5 7.5 5s6.54-2.36 7.5-5C14.54 5.36 11.6 3 8 3zm0 8.2A3.2 3.2 0 1 1 8 4.8a3.2 3.2 0 0 1 0 6.4zm0-5A1.8 1.8 0 1 0 8 9.8 1.8 1.8 0 0 0 8 6.2z"/></svg>
+      <span data-i18n="ctxDirWatch">监控此目录</span>
+    </div>
+    <div class="ctx-divider" role="separator"></div>
+    <div class="ctx-item ctx-danger" role="menuitem" data-cmd="delete">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 2a1 1 0 0 0-1 1v.5H2.75a.75.75 0 0 0 0 1.5h.56l.56 7.86A1.75 1.75 0 0 0 5.62 14.5h4.76a1.75 1.75 0 0 0 1.75-1.64l.56-7.86h.56a.75.75 0 0 0 0-1.5H11V3a1 1 0 0 0-1-1H6zm3.5 1.5h-3V3h3v.5zm-4.68 1.5h6.36l-.54 7.75a.25.25 0 0 1-.25.25H5.62a.25.25 0 0 1-.25-.25L4.82 5z"/></svg>
+      <span data-i18n="ctxDelete">加入待删除</span>
+    </div>
+    <div class="ctx-item ctx-danger hidden" role="menuitem" data-cmd="delete-selected">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 2a1 1 0 0 0-1 1v.5H2.75a.75.75 0 0 0 0 1.5h.56l.56 7.86A1.75 1.75 0 0 0 5.62 14.5h4.76a1.75 1.75 0 0 0 1.75-1.64l.56-7.86h.56a.75.75 0 0 0 0-1.5H11V3a1 1 0 0 0-1-1H6zm3.5 1.5h-3V3h3v.5zm-4.68 1.5h6.36l-.54 7.75a.25.25 0 0 1-.25.25H5.62a.25.25 0 0 1-.25-.25L4.82 5z"/></svg>
+      <span data-i18n="ctxDeleteSelected">将选中项加入待删除</span>
+    </div>
   </div>
 
   <!-- 文件夹右键菜单（重命名 / 删除） -->
-  <div id="folderCtxMenu" class="ctx-menu hidden">
-    <div class="ctx-item folder-ctx-item" data-cmd="rename" data-i18n="folderRename">重命名</div>
-    <div class="ctx-item ctx-danger folder-ctx-item" data-cmd="delete" data-i18n="folderDelete">删除文件夹</div>
+  <div id="folderCtxMenu" class="ctx-menu hidden" role="menu">
+    <div class="ctx-item folder-ctx-item" role="menuitem" data-cmd="rename">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M11.65 1.85a1.75 1.75 0 0 1 2.47 2.47L5.7 12.74a1.5 1.5 0 0 1-.68.39l-2.6.68a.5.5 0 0 1-.61-.61l.68-2.6a1.5 1.5 0 0 1 .39-.68l8.77-8.07zm1.41 1.06a.25.25 0 0 0-.35 0L11.5 4.12l.38.38 1.21-1.21a.25.25 0 0 0 0-.35l-.03-.03zM10.44 5.18 4.19 11.43l-.34 1.32 1.32-.34 6.25-6.25-.98-.98z"/></svg>
+      <span data-i18n="folderRename">重命名</span>
+    </div>
+    <div class="ctx-divider" role="separator"></div>
+    <div class="ctx-item ctx-danger folder-ctx-item" role="menuitem" data-cmd="delete">
+      <svg class="ctx-ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 2a1 1 0 0 0-1 1v.5H2.75a.75.75 0 0 0 0 1.5h.56l.56 7.86A1.75 1.75 0 0 0 5.62 14.5h4.76a1.75 1.75 0 0 0 1.75-1.64l.56-7.86h.56a.75.75 0 0 0 0-1.5H11V3a1 1 0 0 0-1-1H6zm3.5 1.5h-3V3h3v.5zm-4.68 1.5h6.36l-.54 7.75a.25.25 0 0 1-.25.25H5.62a.25.25 0 0 1-.25-.25L4.82 5z"/></svg>
+      <span data-i18n="folderDelete">删除文件夹</span>
+    </div>
   </div>
 
   <!-- 扫描进度遮罩 -->
@@ -752,7 +842,7 @@
       <p id="gotoPathHint" class="note-hint"></p>
       <div id="gotoPathInputRow">
         <input id="gotoPathInput" class="note-input folder-name-input" type="text" spellcheck="false"
-               autocomplete="off" data-i18n-placeholder="gotoPathPlaceholder" placeholder="输入路径，如 D:\360download" />
+               autocomplete="off" data-i18n-placeholder="gotoPathPlaceholder" placeholder="输入路径" />
       </div>
       <div class="note-foot">
         <span class="note-foot-spacer"></span>
@@ -768,6 +858,15 @@
       <div class="settings-head">
         <h2 id="settingsTitleEl" class="settings-title" data-i18n="settings">设置</h2>
         <div class="settings-head-right">
+          <div class="settings-search-wrap" id="settingsSearchWrap">
+            <svg class="settings-search-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path fill="currentColor" d="M6.5 2a4.5 4.5 0 1 0 2.83 8.04l2.82 2.81a.75.75 0 1 0 1.06-1.06l-2.81-2.82A4.5 4.5 0 0 0 6.5 2zm-3 4.5a3 3 0 1 1 6 0 3 3 0 0 1-6 0z"/>
+            </svg>
+            <input id="settingsSearchInput" class="settings-search-input" type="text" autocomplete="off" spellcheck="false"
+                   data-ignore-dirty="1" data-i18n-placeholder="settingsSearchPlaceholder" placeholder="搜索设置项" />
+            <button id="settingsSearchClear" class="btn-plain settings-search-clear hidden" type="button"
+                    data-i18n-title="settingsSearchClear" title="清除搜索">×</button>
+          </div>
           <button id="settingsCloseBtn" class="btn-plain settings-close" data-i18n-title="settingsClose" title="关闭">✕</button>
         </div>
       </div>
@@ -776,9 +875,20 @@
         <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="perf" data-i18n="settingsTabPerf">性能</button>
         <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="ui" data-i18n="settingsTabUi">界面</button>
         <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="log" data-i18n="settingsTabLog">日志</button>
-        <button type="button" class="settings-tab module-off" role="tab" aria-selected="false" data-settings-tab="ai" data-module="ai" data-i18n="settingsTabAi">AI</button>
+        <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="feedback" data-i18n="settingsTabFeedback">反馈</button>
       </div>
       <div class="settings-body">
+        <div id="settingsSearchBar" class="settings-search-bar hidden" role="status" aria-live="polite">
+          <span id="settingsSearchSummary" class="settings-search-summary"></span>
+          <button id="settingsSearchResetBtn" class="btn-plain compact" type="button" data-i18n="settingsSearchClear">清除搜索</button>
+        </div>
+        <div id="settingsSearchEmpty" class="settings-search-empty hidden" role="status" aria-live="polite">
+          <svg class="settings-search-empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+          </svg>
+          <p id="settingsSearchEmptyText" class="settings-search-empty-text"></p>
+          <button id="settingsSearchEmptyResetBtn" class="btn-ghost compact" type="button" data-i18n="settingsSearchClear">清除搜索</button>
+        </div>
         <div class="settings-pane active" data-settings-pane="general" role="tabpanel">
           <p id="settingsFileWarnLine" class="settings-hint hidden"></p>
           <div class="settings-field">
@@ -837,6 +947,111 @@
           <div class="settings-field">
             <div class="settings-row">
               <span class="settings-label">
+                <label data-i18n="closeActionLabel">关闭主窗口时</label>
+                <button type="button" class="settings-q" data-help="closeAction" data-i18n-title="closeActionTitle" title="选择点击窗口关闭按钮时的默认行为：最小化到托盘会释放界面内存，后台服务与定时任务保持运行；退出软件会同时停止后台服务" aria-label="?">?</button>
+              </span>
+              <div class="migrate-radio-group is-row">
+                <label class="migrate-radio"><input type="radio" name="closeActionSetting" value="ask" checked /><span data-i18n="closeActionAsk">每次询问</span></label>
+                <label class="migrate-radio"><input type="radio" name="closeActionSetting" value="tray" /><span data-i18n="closeActionTray">最小化到托盘</span></label>
+                <label class="migrate-radio"><input type="radio" name="closeActionSetting" value="exit" /><span data-i18n="closeActionExit">退出软件</span></label>
+              </div>
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="closeAction" data-i18n="closeActionTitle">选择点击窗口关闭按钮时的默认行为：最小化到托盘会释放界面内存，后台服务、定时任务与目录监控保持运行；退出软件会同时停止后台服务</p>
+            <p id="closeActionSettingWarn" class="close-action-warn hidden" role="status" aria-live="polite"></p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="trayKeepAliveChk" data-i18n="trayKeepAliveLabel">最小化到托盘时休眠保活窗口</label>
+                <button type="button" class="settings-q" data-help="trayKeepAlive" data-i18n-title="trayKeepAliveTitle" title="开启后，最小化到托盘时隐藏主窗口并让界面内核进入系统休眠态，日常会略增少量内存占用，但从托盘再次打开几乎瞬间响应；关闭则彻底释放界面进程内存。" aria-label="?">?</button>
+              </span>
+              <input id="trayKeepAliveChk" type="checkbox" />
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="trayKeepAlive" data-i18n="trayKeepAliveTitle">开启后，最小化到托盘时隐藏主窗口并让界面内核进入系统休眠态，日常会略增少量内存占用，但从托盘再次打开几乎瞬间响应；关闭则彻底释放界面进程内存。</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label data-i18n="pathPickerModeLabel">路径选择器</label>
+                <button type="button" class="settings-q" data-help="pathPickerMode" data-i18n-title="pathPickerModeTitle" title="选择浏览文件夹与导入快照时使用的选择器：软件内置不会阻塞窗口且支持直接粘贴路径；系统默认调用 Windows 原生文件对话框（AI 协同操控界面时仍会自动使用软件内置选择器，避免原生弹窗阻塞）" aria-label="?">?</button>
+              </span>
+              <div class="migrate-radio-group is-row">
+                <label class="migrate-radio"><input type="radio" name="pathPickerModeSetting" value="builtin" checked /><span data-i18n="pathPickerModeBuiltin">软件内置</span></label>
+                <label class="migrate-radio"><input type="radio" name="pathPickerModeSetting" value="native" /><span data-i18n="pathPickerModeNative">系统默认</span></label>
+              </div>
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="pathPickerMode" data-i18n="pathPickerModeTitle">选择浏览文件夹与导入快照时使用的选择器：软件内置不会阻塞窗口且支持直接粘贴路径；系统默认调用 Windows 原生文件对话框（AI 协同操控界面时仍会自动使用软件内置选择器，避免原生弹窗阻塞）</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="autoStartChk" data-i18n="autoStartLabel">开机自动启动</label>
+                <button type="button" class="settings-q" data-help="autoStart" data-i18n-title="autoStartTitle" title="登录系统时仅在后台启动托盘服务，不打开主窗口。点击完成后生效，开启前会列出任务信息供确认，关闭并保存后会移除。" aria-label="?">?</button>
+              </span>
+              <input id="autoStartChk" type="checkbox" />
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="autoStart" data-i18n="autoStartTitle">登录系统时仅在后台启动托盘服务，不打开主窗口。点击完成后生效，开启前会列出任务信息供确认，关闭并保存后会移除。</p>
+            <div id="autoStartDriftBanner" class="path-drift-banner hidden">
+              <span data-i18n="autoStartDriftText">已登记的自启路径与当前程序位置不一致，是否更新为当前路径？</span>
+              <span class="path-drift-actions">
+                <button id="autoStartFixPathBtn" class="btn-primary compact" type="button" data-i18n="autoStartFixPath">更新路径</button>
+                <button id="autoStartRemoveBtn" class="btn-ghost compact" type="button" data-i18n="autoStartRemove">移除自启</button>
+              </span>
+            </div>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="cliAutoApproveDangerChk" data-i18n="cliAutoApproveLabel">允许 CLI 免确认执行高危操作</label>
+                <button type="button" class="settings-q" data-help="cliAutoApprove" data-i18n-title="cliAutoApproveTitle" title="默认关闭。关闭时，外部命令行（含 AI 调用）发起删除磁盘文件、目录迁移、重置设置或卸载清理前都会弹出独立的桌面确认窗。为防越权，此开关仅限本人在桌面设置页手动开启，不可通过外部命令行开启。" aria-label="?">?</button>
+              </span>
+              <input id="cliAutoApproveDangerChk" type="checkbox" />
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="cliAutoApprove" data-i18n="cliAutoApproveTitle">默认关闭。关闭时，外部命令行（含 AI 调用）发起删除磁盘文件、目录迁移、重置设置或卸载清理前都会弹出独立的桌面确认窗。为防越权，此开关仅限本人在桌面设置页手动开启，不可通过外部命令行开启。</p>
+            <p class="settings-hint is-warn" data-i18n="cliAutoApproveWarn">数据安全需谨慎：开启后，外部命令行发起的删除与迁移操作将默认允许，不再逐次弹窗确认。</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="aiGuiAllowDangerChk" data-i18n="aiGuiAllowDangerLabel">允许 AI 操控界面执行危险操作</label>
+                <button type="button" class="settings-q" data-help="aiGuiAllowDanger" data-i18n-title="aiGuiAllowDangerTitle" title="默认关闭。开启前，AI 在遇到高风险按钮时会自动暂停并请您确认；为防止越权，此开关仅限本人在桌面设置页手动修改，不可由 AI 或外部命令行开启。" aria-label="?">?</button>
+              </span>
+              <input id="aiGuiAllowDangerChk" type="checkbox" />
+            </div>
+            <div class="settings-help-panel settings-guard-help hidden" data-help-panel="aiGuiAllowDanger">
+              <p class="settings-guard-help-text" data-i18n="aiGuiAllowDangerTitle">默认关闭。开启前，AI 在遇到高风险按钮时会自动暂停并请您确认；为防止越权，此开关仅限本人在桌面设置页手动修改，不可由 AI 或外部命令行开启。</p>
+              <div class="settings-ai-setup">
+                <span class="settings-ai-setup-hint" data-i18n="setAiSetupHint">想让 AI 帮你排查 C 盘？把配置指令直接发给 Claude Code / Cursor / Codex 等 AI 助手即可自动完成安装与连接：</span>
+                <button id="copyAiSetupPromptBtn" class="btn-ghost compact js-copy-ai-setup" type="button" data-i18n="copyAiSetupPromptBtn">复制给 AI 的配置指令</button>
+              </div>
+            </div>
+            <p class="settings-hint is-warn" data-i18n="aiGuiAllowDangerWarn">数据安全需谨慎：开启后，AI 操控界面时可直接点击删除、迁移、卸载、自启与重置等高风险按钮。</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="safetyRiskPromptChk" data-i18n="safetyRiskPromptLabel">启动与外部调用前显示数据安全风险提醒</label>
+                <button type="button" class="settings-q" data-help="safetyRiskPrompt" data-i18n-title="safetyRiskPromptTitle" title="默认开启。开启时，每次打开软件或由外部命令行（含 AI）首次调用后台前都会弹出数据安全风险确认窗。取消勾选即下次不再提醒；为防止 AI 绕过，此开关不可通过外部命令行关闭。" aria-label="?">?</button>
+              </span>
+              <input id="safetyRiskPromptChk" type="checkbox" checked />
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="safetyRiskPrompt" data-i18n="safetyRiskPromptTitle">默认开启。开启时，每次打开软件或由外部命令行（含 AI）首次调用后台前都会弹出数据安全风险确认窗。取消勾选即下次不再提醒；为防止 AI 绕过，此开关不可通过外部命令行关闭。</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="cliConfirmTimeoutInput" data-i18n="cliConfirmTimeoutLabel">CLI 确认弹窗超时时间</label>
+              </span>
+              <div class="settings-row-actions">
+                <input id="cliConfirmTimeoutInput" class="perf-input" type="number" min="15" max="600" step="5" value="180" style="width:74px;" />
+                <span class="settings-hint" data-i18n="cliConfirmTimeoutUnit">秒</span>
+              </div>
+            </div>
+            <p class="settings-hint" data-i18n="cliConfirmTimeoutDesc">外部命令行触发安全风险提醒或高危确认弹窗时的最长等待秒数（15–600 秒）</p>
+          </div>
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
                 <label for="tempCleanupChk" data-i18n="tempCleanup">快照解压临时文件清理</label>
                 <button type="button" class="settings-q" data-help="tempCleanup" data-i18n-title="tempCleanupTitle" title="压缩快照对比时会在系统临时目录 TEMP 解压出快照副本；开启后工具启动和退出时会自动清理；关闭后这些文件留在临时目录，需手动删除" aria-label="?">?</button>
               </span>
@@ -876,7 +1091,7 @@
             <p id="snapDirMigrateLine" class="settings-hint hidden"></p>
             <p class="settings-help-panel hidden" data-help-panel="snapDir" data-i18n="snapDirTitle">扫描得到的快照会保存在这里。更改后点完成，原来保存的快照会迁到新的快照目录</p>
           </div>
-          <div class="settings-field">
+          <div class="settings-field settings-field-static">
             <div class="settings-row">
               <span class="settings-label">
                 <span data-i18n="deleteBlacklist">删除白名单</span>
@@ -897,13 +1112,15 @@
               <button id="blacklistPickBtn" class="btn-plain compact" type="button" data-i18n="blacklistPick">选择文件夹</button>
               <button id="blacklistAddBtn" class="btn-plain compact" type="button" data-i18n="blacklistAdd">添加</button>
               <button id="blacklistRemoveBtn" class="btn-plain compact" type="button" data-i18n="blacklistRemove">移除</button>
+              <button id="blacklistResetBtn" class="btn-plain compact" type="button" data-i18n="blacklistRestoreDefault">恢复预置规则</button>
             </div>
             <p class="settings-help-panel hidden" data-help-panel="deleteBlacklist" data-i18n="deleteBlacklistTitle">名单中的路径禁止删除，可选三种匹配：
 精确：只保护这一条路径，例如 C:\Games\save.dat
 前缀：保护该路径及其子项，例如 C:\Windows 会连同其下所有文件
 正则：按正则匹配完整路径，例如 (?i)\\Windows\\ 可匹配路径中含 \Windows\ 的项</p>
           </div>
-          <div class="settings-field settings-danger-zone">
+          <div class="settings-divider" role="separator"></div>
+          <div class="settings-field">
             <div class="settings-row">
               <span class="settings-label">
                 <label for="autoCheckUpdateChk" data-i18n="autoCheckUpdate">自动检查更新</label>
@@ -918,14 +1135,6 @@
             </div>
             <p id="checkUpdateStatus" class="settings-hint check-update-status" aria-live="polite"></p>
             <p class="settings-help-panel hidden" data-help-panel="autoCheckUpdate" data-i18n="autoCheckUpdateTitle">启动时在后台从 GitHub 查询最新版本，有新版本时在窗口标题栏提示</p>
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="updateBadgeChk" data-i18n="updateBadge">有新版本时显示提示</label>
-                <button type="button" class="settings-q" data-help="updateBadge" data-i18n-title="updateBadgeTitle" aria-label="?">?</button>
-              </span>
-              <input id="updateBadgeChk" type="checkbox" />
-            </div>
-            <p class="settings-help-panel hidden" data-help-panel="updateBadge" data-i18n="updateBadgeTitle">发现新版本时在窗口标题与侧栏的 GitHub 按钮上给出提示。关闭后仍然可以在本页手动检查更新。</p>
           </div>
           <div class="settings-field">
             <div class="settings-row">
@@ -977,23 +1186,23 @@
 
             <div class="perf-row">
               <span class="settings-label perf-label">
-                <span data-i18n="mftProcs">处理进程数</span>
+                <span data-i18n="mftProcs">解析线程数</span>
                 <button type="button" class="settings-q" data-help="perfProcs" data-i18n-title="mftProcsTitle" aria-label="?">?</button>
               </span>
               <span class="perf-inline">
                 <input id="perfProcs" class="perf-input" type="number" min="1" max="12" step="1" value="11" />
               </span>
             </div>
-            <p class="settings-help-panel hidden" data-help-panel="perfProcs" data-i18n="mftProcsTitle">处理进程数指按 MFT 方式扫描盘符时，解析 MFT 所用的进程个数。MFT 是 NTFS 卷上的文件清单，直接读它比逐个目录遍历快得多。进程越多，解析越快，占用的内存也越多。超过最合适的个数以后，再加进程只会多占内存，速度不会再提升。</p>
+            <p class="settings-help-panel hidden" data-help-panel="perfProcs" data-i18n="mftProcsTitle">解析线程数指按 MFT 方式扫描盘符时，用于并行解析 MFT 的线程个数。MFT 是 NTFS 卷上的文件清单，直接读取比逐个目录遍历快得多。线程越多，解析越快，占用的内存也越多；超过合适数量后再增加线程不会继续提速。</p>
 
             <div class="perf-switch-row">
               <div class="perf-switch" id="perfSwitch">
-                <button class="perf-switch-btn is-active" data-target="procs" type="button" data-i18n="mftProcs">处理进程数</button>
+                <button class="perf-switch-btn is-active" data-target="procs" type="button" data-i18n="mftProcs">解析线程数</button>
                 <button class="perf-switch-btn" data-target="threads" type="button" data-i18n="perfModeThreads">目录遍历线程数</button>
               </div>
               <button type="button" class="settings-q" data-help="perfSwitch" data-i18n-title="perfSwitchTitle" aria-label="?">?</button>
             </div>
-            <p class="settings-help-panel hidden" data-help-panel="perfSwitch" data-i18n="perfSwitchTitle">扫描有两条路径。第一条直接读 NTFS 卷上的 MFT，处理进程数决定这条路径上同时解析表的分段有几个进程。第二条逐个目录遍历，读取线程数决定这条路径上同时读取几个目录。同一次扫描只会走其中一条，两个数值分别保存，供各自那条路径使用。</p>
+            <p class="settings-help-panel hidden" data-help-panel="perfSwitch" data-i18n="perfSwitchTitle">扫描有两条路径。第一条直接读取 NTFS 卷上的 MFT，解析线程数决定同时解析分段所用的线程个数。第二条逐个目录遍历，目录遍历线程数决定同时读取几个目录。同一次扫描只会走其中一条，两个数值分别保存，供各自路径使用。</p>
             <p id="perfHint" class="settings-hint perf-hint"></p>
 
             <div id="perfChartBox" class="mft-proc-chart-box">
@@ -1026,6 +1235,33 @@
         </div>
 
         <div class="settings-pane hidden" data-settings-pane="ui" role="tabpanel">
+          <!-- 一次性 UI 偏好提问（极简单行，点选即提交或关闭，新旧版共享隐藏） -->
+          <section id="uiFeedbackSurveyCard" class="ui-survey-card hidden" aria-labelledby="uiSurveyTitle">
+            <div class="ui-survey-bar">
+              <span id="uiSurveyTitle" class="ui-survey-title" data-i18n="uiSurveyTitle">更喜欢新版还是经典旧版界面？</span>
+              <div class="ui-survey-choices" role="group" aria-labelledby="uiSurveyTitle">
+                <button type="button" class="btn-plain compact ui-survey-opt" data-ui-survey-choice="v2" data-i18n="uiSurveyOptV2">新版界面</button>
+                <button type="button" class="btn-plain compact ui-survey-opt" data-ui-survey-choice="v1" data-i18n="uiSurveyOptV1">经典旧版</button>
+                <button type="button" class="btn-plain compact ui-survey-opt" data-ui-survey-choice="either" data-i18n="uiSurveyOptEither">都可以</button>
+              </div>
+              <button type="button" id="uiSurveyDismissBtn" class="btn-plain compact ui-survey-dismiss" data-i18n-title="uiSurveyDismissTitle" data-i18n-aria-label="uiSurveyDismiss" title="关闭此提问（不再重复显示）" aria-label="不再提示">✕</button>
+            </div>
+            <p id="uiSurveyStatus" class="fb-status hidden" role="status" aria-live="polite"></p>
+          </section>
+
+          <div class="settings-field">
+            <div class="settings-row">
+              <span class="settings-label">
+                <label for="uiVersionSel" data-i18n="uiVersionLabel">界面版本</label>
+                <button type="button" class="settings-q" data-help="uiVersion" data-i18n-title="uiVersionHelp" title="切换界面版本并保存后将自动重启软件生效" aria-label="?">?</button>
+              </span>
+              <select id="uiVersionSel" class="sort-sel worker-sel">
+                <option value="v2" data-i18n="uiVersionV2">新版界面（推荐）</option>
+                <option value="v1" data-i18n="uiVersionV1">经典旧版界面</option>
+              </select>
+            </div>
+            <p class="settings-help-panel hidden" data-help-panel="uiVersion" data-i18n="uiVersionHelp">切换新版现代界面与经典旧版界面，保存后将自动重启软件以加载对应独立前端，所有数据完全共用</p>
+          </div>
           <div class="settings-field">
             <div class="settings-row">
               <span class="settings-label">
@@ -1197,122 +1433,494 @@
           </div>
           <pre id="logView" class="log-view" aria-live="polite"></pre>
         </div>
-        <div class="settings-pane hidden module-off" data-settings-pane="ai" data-module="ai" role="tabpanel">
-          <p class="settings-hint ai-experimental-note" data-i18n="aiExperimentalNote">实验功能：结果仅供参考，请谨慎操作</p>
-          <p class="settings-hint" data-i18n="aiPrivacyNote">启用后，提问时会把所选路径与大小信息发送到您配置的 AI 服务商。密钥仅保存在本机</p>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiEnabledChk" data-i18n="aiEnabled">启用 AI</label>
-              </span>
-              <input id="aiEnabledChk" type="checkbox" />
-            </div>
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiBaseUrl" data-i18n="aiBaseUrl">接口地址</label>
-              </span>
-              <span id="aiBaseUrlHint" class="settings-hint ai-base-url-hint hidden" data-i18n="aiBaseUrlV1Hint" hidden>OpenAI 格式通常以 /v1 结尾，请确认</span>
-            </div>
-            <input id="aiBaseUrl" class="note-input ai-settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiModelSelect" data-i18n="aiModel">模型</label>
-              </span>
-              <div class="settings-row-actions">
-                <button id="aiRemoveModelBtn" class="btn-plain compact" type="button" data-i18n="aiRemoveModel">删除</button>
-                <button id="aiFetchModelsBtn" class="btn-plain compact" type="button" data-i18n="aiFetchModels">获取模型</button>
+
+        <div class="settings-pane hidden" data-settings-pane="feedback" role="tabpanel">
+          <p class="settings-hint fb-banner-v1" data-i18n="fbBannerText">欢迎直接匿名提交问题反馈、功能建议或界面体验意见。仅发送表单内容与软件版本号，不采集本机或磁盘信息。</p>
+          <form id="generalFeedbackForm" class="fb-form" method="POST" novalidate aria-labelledby="fbFormHeading">
+            <h3 id="fbFormHeading" class="fb-sr-only" data-i18n="settingsTabFeedback">反馈</h3>
+            <fieldset class="fb-field fb-radio-fieldset">
+              <legend class="fb-label" data-i18n="fbCategoryLegend">反馈类型</legend>
+              <div class="fb-radio-row">
+                <label class="fb-radio-opt">
+                  <input type="radio" name="fbCategory" value="bug" checked data-ignore-dirty="1" />
+                  <span data-i18n="fbCatBug">问题反馈</span>
+                </label>
+                <label class="fb-radio-opt">
+                  <input type="radio" name="fbCategory" value="feature" data-ignore-dirty="1" />
+                  <span data-i18n="fbCatFeature">功能建议</span>
+                </label>
+                <label class="fb-radio-opt">
+                  <input type="radio" name="fbCategory" value="ui" data-ignore-dirty="1" />
+                  <span data-i18n="fbCatUi">界面体验</span>
+                </label>
+                <label class="fb-radio-opt">
+                  <input type="radio" name="fbCategory" value="other" data-ignore-dirty="1" />
+                  <span data-i18n="fbCatOther">其他</span>
+                </label>
               </div>
+            </fieldset>
+
+            <div class="fb-field">
+              <div class="fb-label-row">
+                <label class="fb-label" for="fbMessageInput">
+                  <span data-i18n="fbMessageLabel">反馈内容</span>
+                  <span class="fb-req" aria-hidden="true">*</span>
+                </label>
+                <span id="fbMessageCount" class="fb-char-count">0 / 2000</span>
+              </div>
+              <span id="fbMessageHint" class="fb-hint" data-i18n="fbMessageHint">请填写具体现象、期望效果或建议（2–2000 字）</span>
+              <textarea id="fbMessageInput" name="message" class="fb-textarea" rows="5" required minlength="2" maxlength="2000"
+                        data-ignore-dirty="1" data-error="fbMessageError" aria-describedby="fbMessageHint" aria-invalid="false"
+                        data-i18n-placeholder="fbMessagePlaceholder" placeholder="例如：哪个页面操作不顺手、遇到什么异常，或希望增加什么功能……"></textarea>
+              <span id="fbMessageError" class="fb-field-error" data-i18n="fbMessageError">请填写至少 2 个字的反馈内容。</span>
             </div>
-            <select id="aiModelSelect" class="note-input ai-settings-input ai-model-select" aria-label="model list">
-              <option value="" data-i18n="aiModelNone">选择模型</option>
-            </select>
-            <div class="ai-model-add-row">
-              <input id="aiModel" class="note-input ai-settings-input" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="aiModelPlaceholder" placeholder="例如 gpt-4o-mini" />
-              <button id="aiAddModelBtn" class="btn-plain compact ai-add-model-btn" type="button" data-i18n="aiAddModel">填入</button>
+
+            <div class="fb-field">
+              <label class="fb-label" for="fbContactInput" data-i18n="fbContactLabel">联系方式（选填）</label>
+              <input id="fbContactInput" name="contact" type="text" class="fb-input" maxlength="120" autocomplete="email"
+                     data-ignore-dirty="1" data-i18n-placeholder="fbContactPlaceholder" placeholder="邮箱或 GitHub 账号（选填，便于必要时回访）" />
             </div>
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiApiKey" data-i18n="aiApiKey">API Key</label>
-              </span>
+
+            <div class="fb-actions">
+              <button type="submit" id="fbSubmitBtn" class="btn-primary compact" data-i18n="fbSubmitBtn">提交反馈</button>
+              <button type="button" id="fbOpenGithubBtn" class="btn-plain compact" data-i18n="fbOpenGithubBtn" data-i18n-title="fbOpenGithubTitle" title="在浏览器打开 GitHub Issues 页面（适合附截图或日志）">前往 GitHub Issues</button>
             </div>
-            <input id="aiApiKey" class="note-input ai-settings-input" type="password" spellcheck="false" autocomplete="off" data-i18n-placeholder="aiKeyPlaceholder" placeholder="粘贴密钥" />
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiExtraPrompt" data-i18n="aiExtraPrompt">追加提示词</label>
-              </span>
-            </div>
-            <textarea id="aiExtraPrompt" class="note-input ai-settings-input ai-extra-prompt" rows="3" data-i18n-placeholder="aiExtraPromptPlaceholder" placeholder="可选，补充你的偏好"></textarea>
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <span data-i18n="aiToolsSettings">工具设置</span>
-                <button type="button" class="settings-q" data-help="aiToolsSettings" data-i18n-title="aiToolsSettingsTitle" title="选择 AI 在右键问 AI 等场景下可以调用的工具。未勾选的工具不会交给模型" aria-label="?">?</button>
-              </span>
-              <button id="aiToolsSettingsBtn" class="btn-plain compact" type="button" data-i18n="aiToolsSettingsBtn">编辑</button>
-            </div>
-            <p id="aiToolsSettingsSummary" class="settings-hint ai-tools-summary"></p>
-            <p class="settings-help-panel hidden" data-help-panel="aiToolsSettings" data-i18n="aiToolsSettingsTitle">选择 AI 在右键问 AI 等场景下可以调用的工具。未勾选的工具不会交给模型</p>
-          </div>
-          <div class="settings-field">
-            <div class="settings-row">
-              <span class="settings-label">
-                <label for="aiCleanupMaxDepth" data-i18n="aiCleanupMaxDepth">清理展开层数</label>
-                <button type="button" class="settings-q" data-help="aiCleanupMaxDepth" data-i18n-title="aiCleanupMaxDepthTitle" title="AI 清理分析用的展开深度，暂未实装。默认 3，范围 1–8" aria-label="?">?</button>
-              </span>
-            </div>
-            <input id="aiCleanupMaxDepth" class="note-input ai-settings-input" type="number" min="1" max="8" step="1" value="3" />
-            <p class="settings-hint" data-i18n="aiCleanupMaxDepthHint">暂未实装，仅预留配置</p>
-            <p class="settings-help-panel hidden" data-help-panel="aiCleanupMaxDepth" data-i18n="aiCleanupMaxDepthTitle">AI 清理分析用的展开深度，暂未实装。默认 3，范围 1–8</p>
-          </div>
+            <p id="fbSubmitStatus" class="fb-status hidden" role="status" aria-live="polite"></p>
+          </form>
         </div>
       </div>
       <div class="settings-foot">
         <button id="resetSettingsBtn" class="btn-plain compact" type="button" data-i18n="resetSettingsBtn" data-i18n-title="resetSettingsTitle" title="删除配置并恢复默认">恢复默认</button>
         <span class="settings-foot-spacer"></span>
-        <button id="aiTestBtn" class="btn-plain compact module-off" type="button" data-module="ai" data-i18n="aiTest">测试连接</button>
         <button id="settingsDoneBtn" class="btn-primary compact" data-i18n="settingsDone">完成</button>
       </div>
     </div>
   </div>
 
-  <!-- AI 磁盘清理：选来源 -->
-  <div id="diskCleanupSourceOverlay" class="overlay hidden">
-    <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="diskCleanupSourceTitle">
-      <div class="note-head">
-        <h2 id="diskCleanupSourceTitle" class="note-title" data-i18n="diskCleanupSourceTitle">AI 清理</h2>
-        <button id="diskCleanupSourceCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
+  <!-- 自动扫描定时任务独立弹窗（与设置页固定同尺寸 720x640 与扁平规范对齐） -->
+  <div id="scheduleOverlay" class="overlay hidden">
+    <div class="panel-card schedule-card" role="dialog" aria-modal="true" aria-labelledby="scheduleDialogTitle">
+      <div class="panel-head">
+        <div class="panel-head-left">
+          <h2 id="scheduleDialogTitle" class="settings-title" data-i18n="schedListTitle">自动扫描任务</h2>
+          <button type="button" class="settings-q" data-help="schedHelp" data-i18n-title="schedHelpText" title="自动任务在托盘后台运行期间按规则触发，退出软件后不会启动。同一路径不能重复添加相同规则；主窗口打开时，触发前会倒计时 10 秒。" aria-label="?">?</button>
+        </div>
+        <button id="scheduleCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" data-i18n-aria-label="settingsClose" title="关闭" aria-label="关闭">✕</button>
       </div>
-      <p class="note-hint confirm-body" data-i18n="diskCleanupSourceHint">选择一份已有快照，或选择目录（该目录需已有扫描快照）</p>
-      <div class="note-foot disk-cleanup-source-actions">
-        <button id="diskCleanupPickSnapBtn" class="btn-primary compact" type="button" data-i18n="diskCleanupPickSnap">选快照</button>
-        <button id="diskCleanupPickFolderBtn" class="btn-plain compact" type="button" data-i18n="diskCleanupPickFolder">选目录</button>
-        <span class="note-foot-spacer"></span>
-        <button id="diskCleanupSourceCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
+
+      <div class="dw-tabs sched-tabs" role="tablist" data-i18n-aria-label="schedTabsLabel" aria-label="自动扫描任务视图">
+        <button id="schedTabTasks" class="dw-tab active" type="button" role="tab" aria-selected="true" tabindex="0" data-sched-tab="tasks">
+          <span data-i18n="schedTabTasks">任务列表</span>
+          <span id="schedTasksCount" class="dw-tab-count"></span>
+        </button>
+        <button id="schedTabHistory" class="dw-tab" type="button" role="tab" aria-selected="false" tabindex="-1" data-sched-tab="history">
+          <span data-i18n="schedTabHistory">触发历史</span>
+          <span id="schedHistoryCount" class="dw-tab-count"></span>
+        </button>
+      </div>
+
+      <div class="panel-body">
+        <p class="settings-help-panel hidden" data-help-panel="schedHelp" data-i18n="schedHelpText">自动任务在托盘后台运行期间按规则触发，退出软件后不会启动。同一路径不能重复添加相同规则；主窗口打开时，触发前会倒计时 10 秒。</p>
+
+        <!-- 子视图 1：任务列表 -->
+        <div id="schedPaneTasks" class="dw-pane" role="tabpanel" aria-labelledby="schedTabTasks">
+          <div id="schedWarnBanner" class="panel-banner is-warn hidden" role="status" aria-live="polite">
+            <span id="schedDaemonHint" class="panel-banner-text"></span>
+            <button id="schedSwitchTrayBtn" class="btn-ghost compact hidden" type="button" data-i18n="switchToTrayBtn">改为最小化到托盘</button>
+          </div>
+          <div id="schedRunningBanner" class="panel-banner is-info sched-running-banner hidden" role="status" aria-live="polite"></div>
+
+          <div id="schedEmpty" class="panel-empty hidden">
+            <svg class="panel-empty-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9.5 2h5M12 2v3.5M18 7.5l1.5-1.5"/>
+              <circle cx="12" cy="13.5" r="8"/>
+              <path d="M12 13.5l3-3"/>
+            </svg>
+            <p class="panel-empty-text" data-i18n="schedEmpty">暂无自动扫描任务，点击下方添加任务创建。</p>
+            <button id="schedEmptyAddBtn" class="btn-primary compact" type="button" data-i18n="schedAddBtn">＋ 添加任务</button>
+          </div>
+
+          <div id="schedList" class="panel-list hidden"></div>
+
+          <div id="schedForm" class="panel-form hidden">
+            <div class="panel-form-head">
+              <h3 id="schedFormTitle" class="panel-form-title" data-i18n="schedFormTitleAdd">添加自动扫描任务</h3>
+            </div>
+            <div class="panel-form-row">
+              <label class="panel-form-label" for="schedRootInput" data-i18n="schedTargetPath">目标路径</label>
+              <div class="panel-form-ctrl">
+                <input id="schedRootInput" class="blacklist-path-input panel-input-grow" type="text" autocomplete="off" spellcheck="false" placeholder="C:\" />
+                <button id="schedBrowseBtn" class="btn-ghost compact" type="button" data-i18n="migrateBrowse">选择</button>
+              </div>
+            </div>
+            <div class="panel-form-row">
+              <span class="panel-form-label" data-i18n="schedTriggerKind">触发条件</span>
+              <div class="panel-form-ctrl">
+                <div class="migrate-radio-group is-row">
+                  <label class="migrate-radio"><input type="radio" name="schedKindRadio" value="time" checked /><span data-i18n="schedKindTime">定时计划</span></label>
+                  <label class="migrate-radio"><input type="radio" name="schedKindRadio" value="free_below" /><span data-i18n="schedKindFreeBelow">空间低于阈值</span></label>
+                </div>
+              </div>
+            </div>
+            <div id="schedTimeOpts" class="panel-form-row">
+              <label class="panel-form-label" for="schedModeSel" data-i18n="schedCycleLabel">执行周期</label>
+              <div class="panel-form-ctrl">
+                <select id="schedModeSel" class="sort-sel">
+                  <option value="interval" data-i18n="schedModeInterval">每隔固定时间</option>
+                  <option value="daily" selected data-i18n="schedModeDaily">每天固定时间</option>
+                  <option value="weekly" data-i18n="schedModeWeekly">每周固定时间</option>
+                </select>
+                <span id="schedIntervalBox" class="panel-inline-group hidden">
+                  <span data-i18n="schedEveryPrefix">每</span>
+                  <input id="schedHoursInput" class="hover-min-input" type="number" min="1" max="168" step="1" value="6" />
+                  <select id="schedUnitSel" class="sort-sel">
+                    <option value="minute" data-i18n="schedUnitMinute">分钟</option>
+                    <option value="hour" selected data-i18n="schedUnitHour">小时</option>
+                    <option value="day" data-i18n="schedUnitDay">天</option>
+                  </select>
+                </span>
+                <span id="schedWeeklyBox" class="panel-inline-group hidden">
+                  <select id="schedWeekdaySel" class="sort-sel">
+                    <option value="0" data-i18n="schedMon">周一</option>
+                    <option value="1" data-i18n="schedTue">周二</option>
+                    <option value="2" data-i18n="schedWed">周三</option>
+                    <option value="3" data-i18n="schedThu">周四</option>
+                    <option value="4" data-i18n="schedFri">周五</option>
+                    <option value="5" data-i18n="schedSat">周六</option>
+                    <option value="6" data-i18n="schedSun">周日</option>
+                  </select>
+                </span>
+                <span id="schedClockBox" class="panel-inline-group">
+                  <input id="schedTimeInput" class="sort-sel" type="time" value="03:00" />
+                </span>
+              </div>
+            </div>
+            <div id="schedBelowOpts" class="panel-form-row hidden">
+              <label class="panel-form-label" for="schedThresholdInput" data-i18n="schedThresholdLabel">阈值设定</label>
+              <div class="panel-form-ctrl">
+                <span data-i18n="schedFreeBelowPrefix">剩余空间小于</span>
+                <input id="schedThresholdInput" class="hover-min-input" type="number" min="1" max="100000" step="1" value="10" />
+                <span data-i18n="schedFreeBelowSuffix">GB 时扫描一次</span>
+              </div>
+            </div>
+            <p id="schedFormErr" class="panel-form-err hidden" role="alert"></p>
+            <div class="panel-form-foot">
+              <button id="schedFormCancelBtn" class="btn-plain compact" type="button" data-i18n="cancel">取消</button>
+              <button id="schedFormSaveBtn" class="btn-primary compact" type="button" data-i18n="schedSaveBtn">保存任务</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子视图 2：触发历史 -->
+        <div id="schedPaneHistory" class="dw-pane hidden" role="tabpanel" aria-labelledby="schedTabHistory">
+          <div class="sched-hist-toolbar">
+            <span class="settings-foot-spacer"></span>
+            <button id="schedHistoryRefreshBtn" class="btn-ghost compact" type="button" data-i18n="refresh">刷新</button>
+            <button id="schedHistoryClearBtn" class="btn-ghost compact sched-del-btn" type="button" data-i18n="schedHistoryClear">清空历史</button>
+          </div>
+          <div id="schedHistoryEmpty" class="panel-empty hidden">
+            <svg class="panel-empty-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 7.5V12l3 2"/>
+            </svg>
+            <p class="panel-empty-text" data-i18n="schedHistoryEmpty">暂无触发记录</p>
+          </div>
+          <div id="schedHistoryList" class="panel-list hidden" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <div class="panel-foot">
+        <button id="schedAddBtn" class="btn-primary compact" type="button" data-i18n="schedAddBtn">＋ 添加任务</button>
+        <span id="schedSummary" class="panel-foot-summary"></span>
+        <span id="schedStatusPill" class="panel-status-pill is-ok">
+          <span id="schedStatusPillText" data-i18n="schedStatusOk">托盘后台就绪</span>
+        </span>
+        <span class="settings-foot-spacer"></span>
+        <button id="scheduleDoneBtn" class="btn-plain compact" type="button" data-i18n="close">关闭</button>
       </div>
     </div>
   </div>
 
-  <!-- AI 磁盘清理：从列表选快照 -->
-  <div id="diskCleanupSnapOverlay" class="overlay hidden">
-    <div class="confirm-card disk-cleanup-snap-card" role="dialog" aria-modal="true" aria-labelledby="diskCleanupSnapTitle">
-      <div class="note-head">
-        <h2 id="diskCleanupSnapTitle" class="note-title" data-i18n="diskCleanupSnapTitle">选择快照</h2>
-        <button id="diskCleanupSnapCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
+  <!-- 目录监控与写入进程追踪独立原生模态弹窗（与设置页固定同尺寸 720x640 与扁平规范对齐） -->
+  <dialog id="dirWatchDialog" class="panel-card dirwatch-dialog" closedby="any" aria-labelledby="dirWatchDialogTitle">
+    <div class="panel-head">
+      <div class="panel-head-left">
+        <h1 id="dirWatchDialogTitle" class="settings-title" data-i18n="dirWatchTitle">目录监控</h1>
+        <button type="button" class="settings-q" data-help="dirWatchHelp" data-i18n-title="dirWatchHelpText" title="在后台托盘持续监控指定目录的明显体积增长，自动识别写入进程。低阈值变动会被过滤，写完立刻删除的临时文件不计入净增长。" aria-label="?">?</button>
       </div>
-      <p id="diskCleanupSnapHint" class="note-hint confirm-body" data-i18n="diskCleanupSnapHint">将按该快照中的体积分布做清理分析</p>
-      <div id="diskCleanupSnapList" class="disk-cleanup-snap-list" role="listbox"></div>
-      <div class="note-foot">
+      <button id="dirWatchCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" data-i18n-aria-label="settingsClose" title="关闭" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="dw-tabs" role="tablist" data-i18n-aria-label="dirWatchTabsLabel" aria-label="目录监控视图">
+      <button id="dirWatchTabRules" class="dw-tab active" type="button" role="tab" aria-selected="true" aria-controls="dirWatchPaneRules" data-dw-tab="rules">
+        <span data-i18n="dirWatchTabRules">监控目录</span>
+        <span id="dirWatchRulesCount" class="dw-tab-count"></span>
+      </button>
+      <button id="dirWatchTabEvents" class="dw-tab" type="button" role="tab" aria-selected="false" aria-controls="dirWatchPaneEvents" data-dw-tab="events">
+        <span data-i18n="dirWatchTabEvents">增长记录</span>
+        <span id="dirWatchEventsCount" class="dw-tab-count"></span>
+        <span id="dirWatchEventsDot" class="dw-tab-dot hidden" aria-hidden="true"></span>
+      </button>
+    </div>
+
+    <div class="panel-body">
+      <p class="settings-help-panel hidden" data-help-panel="dirWatchHelp" data-i18n="dirWatchHelpText">在后台托盘持续监控指定目录的明显体积增长，自动识别写入进程。低阈值变动会被过滤，写完立刻删除的临时文件不计入净增长。</p>
+      <div id="dirWatchExitWarnBanner" class="panel-banner is-warn hidden" role="status" aria-live="polite">
+        <span class="panel-banner-text" data-i18n="dirWatchExitWarn">目录监控依赖系统托盘在后台持续运行；当前关闭主窗口会直接退出软件，关闭窗口后将停止监控。</span>
+        <button id="dwSwitchTrayBtn" class="btn-ghost compact" type="button" data-i18n="switchToTrayBtn">改为最小化到托盘</button>
+      </div>
+      <div id="dirWatchBasicHint" class="panel-banner is-info hidden">
+        <span class="panel-banner-text" data-i18n="dirWatchBasicBanner">当前为普通权限基础模式，部分短时碎文件仅可推测来源；以管理员身份重启软件后将自动切换为精准内核追踪。</span>
+      </div>
+      <div id="dirWatchNotice" class="dirwatch-notice hidden" role="status" aria-live="polite">
+        <span id="dirWatchNoticeText" class="dirwatch-notice-text"></span>
+        <button id="dirWatchNoticeCloseBtn" class="btn-plain dirwatch-notice-close" type="button" data-i18n-aria-label="settingsClose" aria-label="关闭">✕</button>
+      </div>
+
+      <!-- 子视图 1：监控目录列表与表单 -->
+      <div id="dirWatchPaneRules" class="dw-pane" role="tabpanel" aria-labelledby="dirWatchTabRules">
+        <div id="dirWatchRulesEmpty" class="panel-empty hidden">
+          <svg class="panel-empty-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+            <path d="M6.5 13.5h2.5l1.5-3.2 2.4 5.4 1.6-2.2h3"/>
+          </svg>
+          <p class="panel-empty-text" data-i18n="dirWatchRulesEmpty">暂无监控目录。添加常用缓存或下载目录，或在对比树文件夹上右键加入。</p>
+          <button id="dwEmptyAddBtn" class="btn-primary compact" type="button" data-i18n="dirWatchAddBtn">＋ 添加监控目录</button>
+        </div>
+
+        <div id="dirWatchRulesList" class="panel-list hidden"></div>
+
+        <div id="dirWatchForm" class="panel-form hidden">
+          <div class="panel-form-head">
+            <h3 id="dwFormTitle" class="panel-form-title" data-i18n="dirWatchFormTitleAdd">添加监控目录</h3>
+          </div>
+          <div class="panel-form-row">
+            <label class="panel-form-label" for="dwPathInput" data-i18n="dirWatchPathLabel">监控目录</label>
+            <div class="panel-form-ctrl">
+              <input id="dwPathInput" class="blacklist-path-input panel-input-grow" type="text" autocomplete="off" spellcheck="false" placeholder="C:\Users\...\AppData\Local\Temp" />
+              <button id="dwBrowseBtn" class="btn-ghost compact" type="button" data-i18n="migrateBrowse">选择</button>
+            </div>
+          </div>
+          <div class="panel-form-row">
+            <label class="panel-form-label" for="dwThresholdInput" data-i18n="dirWatchThresholdLabel">记录阈值</label>
+            <div class="panel-form-ctrl">
+              <span data-i18n="dirWatchThresholdPrefix">净增达到</span>
+              <input id="dwThresholdInput" class="hover-min-input" type="number" min="1" max="102400" step="1" value="50" />
+              <span data-i18n="dirWatchThresholdSuffix">MB 时生成记录</span>
+            </div>
+          </div>
+          <div class="panel-form-row">
+            <label class="panel-form-label" for="dwNoteInput" data-i18n="dirWatchNoteLabel">备注</label>
+            <div class="panel-form-ctrl">
+              <input id="dwNoteInput" class="blacklist-path-input panel-input-grow" type="text" maxlength="120" autocomplete="off" data-i18n-placeholder="dirWatchNotePlaceholder" placeholder="可选，例如：微信缓存 / 临时目录" />
+            </div>
+          </div>
+          <div class="panel-form-row">
+            <span class="panel-form-label" data-i18n="dirWatchNotifyLabel">系统提醒</span>
+            <div class="panel-form-ctrl">
+              <label class="migrate-radio" for="dwNotifyChk">
+                <input id="dwNotifyChk" type="checkbox" checked />
+                <span data-i18n="dirWatchNotifyDesc">生成记录时弹出 Windows 系统通知（同目录 5 分钟冷却）</span>
+              </label>
+            </div>
+          </div>
+          <p id="dwFormErr" class="panel-form-err hidden" role="alert"></p>
+          <div class="panel-form-foot">
+            <button id="dwFormCancelBtn" class="btn-plain compact" type="button" data-i18n="cancel">取消</button>
+            <button id="dwFormSaveBtn" class="btn-primary compact" type="button" data-i18n="dirWatchSaveBtn">保存监控</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 子视图 2：增长记录 -->
+      <div id="dirWatchPaneEvents" class="dw-pane hidden" role="tabpanel" aria-labelledby="dirWatchTabEvents">
+        <div class="dw-events-filters">
+          <div class="dw-events-toolbar">
+            <label class="sr-only" for="dwEventFilterSel" data-i18n="dirWatchFilterLabel">按监控目录筛选</label>
+            <select id="dwEventFilterSel" class="sort-sel dw-filter-sel">
+              <option value="" data-i18n="dirWatchFilterAll">全部监控目录</option>
+            </select>
+            <label class="sr-only" for="dwEventProcSel" data-i18n="dirWatchProcFilterLabel">按写入程序筛选</label>
+            <select id="dwEventProcSel" class="sort-sel dw-proc-sel">
+              <option value="" data-i18n="dirWatchProcFilterAll">全部写入程序</option>
+            </select>
+            <span class="settings-foot-spacer"></span>
+            <button id="dwEventsRefreshBtn" class="btn-ghost compact" type="button" data-i18n="refresh">刷新</button>
+            <button id="dwEventsClearBtn" class="btn-ghost compact" type="button" aria-expanded="false" aria-controls="dwClearPanel" data-i18n="dirWatchClearEvents">清理记录</button>
+          </div>
+          <div class="dw-events-toolbar is-sub">
+            <label class="sr-only" for="dwEventTimePresetSel" data-i18n="dirWatchTimePresetLabel">按时间范围筛选</label>
+            <select id="dwEventTimePresetSel" class="sort-sel dw-time-sel">
+              <option value="all" data-i18n="dirWatchTimeAll">全部时间</option>
+              <option value="today" data-i18n="dirWatchTimeToday">今天</option>
+              <option value="7d" data-i18n="dirWatchTime7d">近 7 天</option>
+              <option value="30d" data-i18n="dirWatchTime30d">近 30 天</option>
+              <option value="custom" data-i18n="dirWatchTimeCustom">自定义日期</option>
+            </select>
+            <div id="dwEventDateRange" class="dw-date-range hidden">
+              <label class="sr-only" for="dwEventDateFrom" data-i18n="dirWatchDateFromLabel">开始日期</label>
+              <input id="dwEventDateFrom" class="sort-sel dw-date-input" type="date" />
+              <span class="dw-date-sep" data-i18n="dirWatchDateSep">至</span>
+              <label class="sr-only" for="dwEventDateTo" data-i18n="dirWatchDateToLabel">结束日期</label>
+              <input id="dwEventDateTo" class="sort-sel dw-date-input" type="date" />
+            </div>
+            <label class="sr-only" for="dwEventTimeQuery" data-i18n="dirWatchTimeQueryLabel">按时间搜索</label>
+            <input id="dwEventTimeQuery" class="blacklist-path-input dw-time-query" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="dirWatchTimeQueryPlaceholder" placeholder="搜索时间，如 2026-12-05 或 23:01" />
+            <button id="dwEventsResetFilterBtn" class="btn-plain compact hidden" type="button" data-i18n="dirWatchResetFilter">重置</button>
+          </div>
+        </div>
+
+        <!-- 按条件清理记录面板（支持目录 / 保留最近 N 条 / 超过 N 天 / 时间段 / 清空全部 + 实时预览） -->
+        <div id="dwClearPanel" class="panel-form dw-clear-panel hidden">
+          <div class="panel-form-head">
+            <h3 class="panel-form-title" data-i18n="dirWatchClearPanelTitle">清理增长记录</h3>
+          </div>
+          <div class="panel-form-row">
+            <label class="panel-form-label" for="dwClearRuleSel" data-i18n="dirWatchClearScopeLabel">目标目录</label>
+            <div class="panel-form-ctrl">
+              <select id="dwClearRuleSel" class="sort-sel panel-input-grow">
+                <option value="" data-i18n="dirWatchFilterAll">全部监控目录</option>
+              </select>
+            </div>
+          </div>
+          <div class="panel-form-row">
+            <span class="panel-form-label" data-i18n="dirWatchClearModeLabel">清理方式</span>
+            <div class="panel-form-ctrl">
+              <div class="migrate-radio-group is-row">
+                <label class="migrate-radio"><input type="radio" name="dwClearMode" value="keep_latest" checked /><span data-i18n="dirWatchClearModeKeep">保留最近 N 条</span></label>
+                <label class="migrate-radio"><input type="radio" name="dwClearMode" value="older_than_days" /><span data-i18n="dirWatchClearModeDays">超过 N 天</span></label>
+                <label class="migrate-radio"><input type="radio" name="dwClearMode" value="date_range" /><span data-i18n="dirWatchClearModeRange">按时间段</span></label>
+                <label class="migrate-radio is-danger"><input type="radio" name="dwClearMode" value="all" /><span data-i18n="dirWatchClearModeAll">清空全部</span></label>
+              </div>
+            </div>
+          </div>
+          <div id="dwClearKeepRow" class="panel-form-row">
+            <label class="panel-form-label" for="dwClearKeepInput" data-i18n="dirWatchClearKeepLabel">保留条数</label>
+            <div class="panel-form-ctrl">
+              <span data-i18n="dirWatchClearKeepPrefix">保留最近</span>
+              <input id="dwClearKeepInput" class="hover-min-input" type="number" min="0" max="500" step="1" value="100" />
+              <span data-i18n="dirWatchClearKeepSuffix">条，删除更早记录</span>
+            </div>
+          </div>
+          <div id="dwClearDaysRow" class="panel-form-row hidden">
+            <label class="panel-form-label" for="dwClearDaysInput" data-i18n="dirWatchClearDaysLabel">超出天数</label>
+            <div class="panel-form-ctrl">
+              <span data-i18n="dirWatchClearDaysPrefix">删除超过</span>
+              <input id="dwClearDaysInput" class="hover-min-input" type="number" min="1" max="36500" step="1" value="30" />
+              <span data-i18n="dirWatchClearDaysSuffix">天前的记录</span>
+            </div>
+          </div>
+          <div id="dwClearRangeRow" class="panel-form-row hidden">
+            <span class="panel-form-label" data-i18n="dirWatchClearRangeLabel">时间范围</span>
+            <div class="panel-form-ctrl">
+              <label class="sr-only" for="dwClearDateFrom" data-i18n="dirWatchDateFromLabel">开始日期</label>
+              <input id="dwClearDateFrom" class="sort-sel dw-date-input" type="date" />
+              <span class="dw-date-sep" data-i18n="dirWatchDateSep">至</span>
+              <label class="sr-only" for="dwClearDateTo" data-i18n="dirWatchDateToLabel">结束日期</label>
+              <input id="dwClearDateTo" class="sort-sel dw-date-input" type="date" />
+            </div>
+          </div>
+          <p id="dwClearAllWarn" class="panel-form-err hidden" data-i18n="dirWatchClearAllWarn">将删除所选范围内的全部增长记录，清理后无法恢复。</p>
+          <div class="panel-form-foot dw-clear-foot">
+            <span id="dwClearPreview" class="dw-clear-preview" role="status" aria-live="polite"></span>
+            <div class="dw-clear-acts">
+              <button id="dwClearCancelBtn" class="btn-plain compact" type="button" data-i18n="cancel">取消</button>
+              <button id="dwClearConfirmBtn" class="btn-danger compact" type="button" data-i18n="dirWatchClearConfirmBtn">确认清理</button>
+            </div>
+          </div>
+        </div>
+        <div id="dirWatchEventsEmpty" class="panel-empty hidden">
+          <svg class="panel-empty-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>
+          </svg>
+          <p id="dirWatchEventsEmptyText" class="panel-empty-text" data-i18n="dirWatchEventsEmpty">暂未捕获到超过阈值的目录增长记录。</p>
+          <button id="dwEmptyResetFilterBtn" class="btn-ghost compact hidden" type="button" data-i18n="dirWatchResetFilter">重置</button>
+        </div>
+        <div id="dirWatchEventsList" class="panel-list hidden" aria-live="polite"></div>
+        <div id="dwEventsLoadMoreWrap" class="dw-load-more hidden">
+          <button id="dwEventsLoadMoreBtn" class="btn-ghost compact" type="button"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-foot">
+      <button id="dwAddBtn" class="btn-primary compact" type="button" data-i18n="dirWatchAddBtn">＋ 添加监控目录</button>
+      <span id="dirWatchFootSummary" class="panel-foot-summary"></span>
+      <span id="dirWatchModePill" class="panel-status-pill is-warn">
+        <span id="dirWatchModePillText" data-i18n="dirWatchModeBasic">基础模式</span>
+      </span>
+      <span class="settings-foot-spacer"></span>
+      <button id="dirWatchDoneBtn" class="btn-plain compact" type="button" data-i18n="close">关闭</button>
+    </div>
+  </dialog>
+
+  <!-- 开机自动启动显式确认弹窗：透明告知任务名、触发条件、程序位置与拦截说明 -->
+  <div id="taskConfirmOverlay" class="overlay hidden">
+    <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="taskConfirmTitle">
+      <div class="note-head">
+        <h2 id="taskConfirmTitle" class="note-title" data-i18n="taskConfirmTitle">确认开启开机自动启动</h2>
+        <button id="taskConfirmCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
+      </div>
+      <div class="confirm-content">
+        <p id="taskConfirmBody" class="confirm-body" data-i18n="taskConfirmBody">登录系统时仅在后台启动托盘服务，不打开主窗口，平时只占很少内存。</p>
+        <div class="task-confirm-meta">
+          <div class="task-confirm-row">
+            <span class="task-confirm-k" data-i18n="taskConfirmNameLabel">任务名称</span>
+            <span id="taskConfirmName" class="task-confirm-v">WhoShitsOnMyC_AutoStart</span>
+          </div>
+          <div class="task-confirm-row">
+            <span class="task-confirm-k" data-i18n="taskConfirmTriggerLabel">触发条件</span>
+            <span class="task-confirm-v" data-i18n="taskConfirmTriggerValue">登录系统时后台静默运行（管理员权限）</span>
+          </div>
+          <div class="task-confirm-row">
+            <span class="task-confirm-k" data-i18n="taskConfirmPathLabel">程序位置</span>
+            <span id="taskConfirmPath" class="task-confirm-v"></span>
+          </div>
+        </div>
+        <div class="task-av-notice" data-i18n="taskConfirmAvNotice">写入系统任务计划时，若安全软件弹出提示请选择允许。关闭此开关并保存，或卸载软件时会自动移除。</div>
+      </div>
+      <div class="note-foot confirm-foot">
         <span class="note-foot-spacer"></span>
-        <button id="diskCleanupSnapCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
+        <button id="taskConfirmCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
+        <button id="taskConfirmOkBtn" class="btn-primary compact" type="button" data-i18n="taskConfirmOk">确认登记</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 关闭主窗口选择弹窗：close_action=ask 时触发 -->
+  <div id="closeChoiceOverlay" class="overlay hidden">
+    <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="closeChoiceTitle">
+      <div class="note-head">
+        <h2 id="closeChoiceTitle" class="note-title" data-i18n="closeChoiceTitle">关闭主窗口</h2>
+        <button id="closeChoiceCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
+      </div>
+      <div class="confirm-content">
+        <p class="confirm-body" data-i18n="closeChoiceBody">请选择关闭主窗口后的处理方式。后续可在设置的通用页面修改此选项。</p>
+        <div class="close-choice-list">
+          <label class="close-choice-item">
+            <input type="radio" name="closeChoiceRadio" value="tray" checked />
+            <span>
+              <span class="close-choice-title" data-i18n="closeActionTray">最小化到托盘</span>
+              <span class="close-choice-desc" data-i18n="closeChoiceTrayDesc">关闭主窗口释放界面内存，仅在系统托盘保留极轻后台服务。</span>
+            </span>
+          </label>
+          <label id="closeChoiceExitItem" class="close-choice-item">
+            <input type="radio" name="closeChoiceRadio" value="exit" />
+            <span>
+              <span class="close-choice-title" data-i18n="closeActionExit">退出软件</span>
+              <span id="closeChoiceExitDesc" class="close-choice-desc" data-i18n="closeChoiceExitDesc">关闭主窗口并停止后台服务与系统托盘图标。</span>
+            </span>
+          </label>
+        </div>
+      </div>
+      <div class="note-foot confirm-foot">
+        <label class="confirm-checkbox-row" for="closeChoiceRememberChk">
+          <input id="closeChoiceRememberChk" type="checkbox" />
+          <span data-i18n="closeChoiceRemember">记住此次选择</span>
+        </label>
+        <span class="note-foot-spacer"></span>
+        <button id="closeChoiceCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
+        <button id="closeChoiceOkBtn" class="btn-primary compact" type="button" data-i18n="confirmOk">确定</button>
       </div>
     </div>
   </div>
@@ -1430,45 +2038,133 @@
     </div>
   </div>
 
-  <!-- AI 工具设置：选择可调用的 tool -->
-  <div id="aiToolsSettingsOverlay" class="overlay hidden">
-    <div class="confirm-card ai-tools-settings-card" role="dialog" aria-modal="true" aria-labelledby="aiToolsSettingsDialogTitle">
-      <div class="note-head">
-        <h2 id="aiToolsSettingsDialogTitle" class="note-title" data-i18n="aiToolsSettingsDialogTitle">可调用的工具</h2>
-        <button id="aiToolsSettingsCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
-      </div>
-      <p class="note-hint confirm-body" data-i18n="aiToolsSettingsDialogHint">勾选后，右键问 AI 等场景下模型才可使用对应工具；申请加入待删除仍须你确认</p>
-      <div id="aiToolsSettingsList" class="ai-tools-settings-list" role="group"></div>
-      <div class="note-foot">
-        <span class="note-foot-spacer"></span>
-        <button id="aiToolsSettingsCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
-        <button id="aiToolsSettingsOkBtn" class="btn-primary compact" type="button" data-i18n="aiToolsSettingsOk">确定</button>
+  <!-- 首次或开启提醒时的数据安全风险确认：使用原生模态 dialog，需明确点击“我知道了”或“拒绝” -->
+  <dialog id="safetyRiskDialog" class="safety-risk-dialog" closedby="none" aria-labelledby="safetyRiskTitle">
+    <div class="safety-risk-head">
+      <span class="safety-risk-badge" aria-hidden="true">!</span>
+      <div class="safety-risk-titles">
+        <h1 id="safetyRiskTitle" class="safety-risk-title" data-i18n="safetyRiskDialogTitle">数据安全风险提示</h1>
+        <p id="safetyRiskSubtitle" class="safety-risk-subtitle" data-i18n="safetyRiskDialogSubtitle">数据无价，请务必自行辨认并审慎核实风险</p>
       </div>
     </div>
-  </div>
+    <div class="safety-risk-content">
+      <p class="safety-risk-banner" data-i18n="safetyRiskDialogBanner">使用本软件或交由AI进行磁盘排查、清理与目录迁移均可能存在不可逆的数据丢失风险，软件会尽可能的保证但一切风险与后果均由您自行承担。</p>
+      <ul class="safety-risk-list">
+        <li data-i18n="safetyRiskDialogItem1">AI 的分析、判断与操作建议并不可信，随时可能出现误判或误操作，请务必由您本人逐项辨认核实。</li>
+        <li data-i18n="safetyRiskDialogItem2">执行文件删除或目录迁移前请提前备份重要数据；点击“拒绝”将立即退出软件，并阻止 AI 继续操作，直到您重新打开并同意。</li>
+        <li data-i18n="safetyRiskDialogItem3">点击“我知道了”即代表您已知悉上述风险，并同意自行承担由此产生的一切后果。</li>
+      </ul>
+    </div>
+    <form method="dialog" class="safety-risk-foot">
+      <label class="perf-prompt-check safety-risk-check" for="safetyRiskDontRemindChk">
+        <input id="safetyRiskDontRemindChk" type="checkbox" />
+        <span data-i18n="safetyRiskDontRemind">下次不再提醒</span>
+      </label>
+      <span class="note-foot-spacer"></span>
+      <button id="safetyRiskRejectBtn" class="btn-plain" type="submit" value="reject" autofocus data-i18n="safetyRiskReject">拒绝</button>
+      <button id="safetyRiskAcceptBtn" class="btn-primary compact" type="submit" value="accept" data-i18n="safetyRiskAccept">我知道了</button>
+    </form>
+  </dialog>
 
-  <!-- AI 提议入队：可勾选路径清单 -->
-  <div id="pendingChecklistOverlay" class="overlay hidden">
-    <div class="confirm-card pending-checklist-card" role="dialog" aria-modal="true" aria-labelledby="pendingChecklistTitle">
-      <div class="note-head">
-        <h2 id="pendingChecklistTitle" class="note-title" data-i18n="pendingChecklistTitle">选择要加入的项</h2>
-        <button id="pendingChecklistCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭">✕</button>
+  <!-- 启动时检测到后台已有活跃对比树：询问是否同步到主界面 -->
+  <dialog id="compareSyncDialog" class="compare-sync-dialog" closedby="any" aria-labelledby="compareSyncTitle">
+    <div class="compare-sync-head">
+      <span class="compare-sync-badge" aria-hidden="true">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M2.75 5.5a5.5 5.5 0 0 1 9.6-1.85l.9-.9a.5.5 0 0 1 .85.35V6a.5.5 0 0 1-.5.5h-2.9a.5.5 0 0 1-.35-.85l.93-.93A4 4 0 0 0 4.2 6.08a.75.75 0 0 1-1.45-.58zm10.5 5a5.5 5.5 0 0 1-9.6 1.85l-.9.9a.5.5 0 0 1-.85-.35V10a.5.5 0 0 1 .5-.5h2.9a.5.5 0 0 1 .35.85l-.93.93a4 4 0 0 0 7.08-1.36.75.75 0 1 1 1.45.58z"/>
+        </svg>
+      </span>
+      <div class="compare-sync-titles">
+        <h1 id="compareSyncTitle" class="compare-sync-title" data-i18n="compareSyncTitle">后台已有打开的对比树</h1>
+        <p id="compareSyncSubtitle" class="compare-sync-subtitle" data-i18n="compareSyncSubCli">来自外部命令行 / AI 调用 · 唯一后台共享同一份对比会话</p>
       </div>
-      <p id="pendingChecklistHint" class="pending-checklist-hint" data-i18n="pendingChecklistHint">AI 请求将下列内容加入待删除列表，文件删除仍需要你的审批</p>
-      <div class="pending-checklist-toolbar">
-        <button id="pendingChecklistSelectAllBtn" class="btn-plain compact" type="button" data-i18n="pendingChecklistSelectAll">全选</button>
-        <button id="pendingChecklistSelectNoneBtn" class="btn-plain compact" type="button" data-i18n="pendingChecklistSelectNone">全不选</button>
+      <button id="compareSyncCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭" aria-label="Close">✕</button>
+    </div>
+    <div class="compare-sync-content">
+      <div class="compare-sync-meta">
+        <span id="compareSyncRoot" class="compare-sync-root"></span>
+        <span id="compareSyncModeTag" class="compare-sync-mode-tag"></span>
+        <span id="compareSyncDelta" class="compare-sync-delta"></span>
       </div>
-      <div id="pendingChecklistList" class="pending-checklist-list" role="group"></div>
-      <div class="note-foot">
-        <span class="note-foot-spacer"></span>
-        <button id="pendingChecklistCancelBtn" class="btn-plain" type="button" data-i18n="cancel">取消</button>
-        <button id="pendingChecklistOkBtn" class="btn-primary compact" type="button" data-i18n="pendingChecklistConfirm">加入选中项</button>
+      <div class="compare-sync-cards">
+        <div id="compareSyncOldCard" class="compare-sync-item">
+          <span id="compareSyncOldRole" class="pick-role old-c" data-i18n="pickOldLabel">基准</span>
+          <div class="compare-sync-item-main">
+            <div id="compareSyncOldLine" class="compare-sync-item-line"></div>
+            <div id="compareSyncOldNote" class="compare-sync-item-note hidden"></div>
+          </div>
+        </div>
+        <div id="compareSyncNewCard" class="compare-sync-item">
+          <span class="pick-role new-c" data-i18n="pickNewLabel">当前</span>
+          <div class="compare-sync-item-main">
+            <div id="compareSyncNewLine" class="compare-sync-item-line"></div>
+            <div id="compareSyncNewNote" class="compare-sync-item-note hidden"></div>
+          </div>
+        </div>
+      </div>
+      <p class="compare-sync-note" data-i18n="compareSyncNote">后台同一时间仅维护一份对比会话。同步后将直接在主界面载入该对比树，无需重复解压；选择「暂不同步」不会中断后台会话。</p>
+    </div>
+    <form method="dialog" class="compare-sync-foot">
+      <span class="note-foot-spacer"></span>
+      <button id="compareSyncSkipBtn" class="btn-plain" type="submit" value="skip" data-i18n="compareSyncSkip">暂不同步</button>
+      <button id="compareSyncOkBtn" class="btn-primary compact" type="submit" value="sync" autofocus data-i18n="compareSyncOk">同步到主界面</button>
+    </form>
+  </dialog>
+
+  <!-- 应用内路径选择器：目录与文件统一浏览器（原生 modal dialog，底部保留系统对话框回退） -->
+  <dialog id="pathPickerDialog" class="path-picker-dialog" closedby="any" aria-labelledby="pathPickerTitle">
+    <div class="pp-head">
+      <div class="pp-titles">
+        <h1 id="pathPickerTitle" class="pp-title" data-i18n="pathPickerTitleFolder">选择文件夹</h1>
+        <p id="pathPickerSubtitle" class="pp-subtitle" data-i18n="pathPickerSubtitleFolder">单击文件夹即可选中并原地展开，或在地址栏直接粘贴路径按回车前往</p>
+      </div>
+      <button id="pathPickerCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="settingsClose" title="关闭" aria-label="Close">✕</button>
+    </div>
+    <div class="pp-toolbar">
+      <button id="pathPickerUpBtn" class="btn-plain pp-nav-btn" type="button" data-i18n-title="pathPickerUpTitle" title="返回上一级目录" aria-label="Up">↑</button>
+      <button id="pathPickerRefreshBtn" class="btn-plain pp-nav-btn" type="button" data-i18n-title="pathPickerRefreshTitle" title="刷新当前目录" aria-label="Refresh">⟳</button>
+      <label for="pathPickerPathInput" class="sr-only" data-i18n="pathPickerPathLabel">路径地址</label>
+      <input id="pathPickerPathInput" class="pp-path-input" type="text" autocomplete="off" spellcheck="false" autofocus
+             data-i18n-placeholder="pathPickerPathPlaceholder" placeholder="输入或粘贴路径，例如 C:\Users" />
+      <button id="pathPickerGoBtn" class="btn-plain pp-go-btn" type="button" data-i18n="pathPickerGo">前往</button>
+      <input id="pathPickerFilterInput" class="pp-filter-input" type="search" autocomplete="off" spellcheck="false"
+             data-i18n-placeholder="pathPickerFilterPlaceholder" placeholder="筛选当前列表" />
+    </div>
+    <div class="pp-subbar">
+      <div id="pathPickerCrumbs" class="pp-crumbs" role="navigation" aria-label="Path"></div>
+      <div class="pp-subbar-controls">
+        <select id="pathPickerExtSel" class="pp-ext-sel hidden" aria-label="File type"></select>
+        <label class="pp-hidden-chk" for="pathPickerHiddenChk">
+          <input id="pathPickerHiddenChk" type="checkbox" />
+          <span data-i18n="pathPickerShowHidden">显示隐藏项</span>
+        </label>
       </div>
     </div>
-  </div>
+    <div class="pp-main">
+      <aside class="pp-sidebar">
+        <div id="pathPickerShortcuts" class="pp-shortcuts"></div>
+      </aside>
+      <div class="pp-list-pane">
+        <div class="pp-list-head">
+          <button id="pathPickerSortNameBtn" class="pp-col-name pp-sort-btn is-active" type="button" data-sort-key="name" aria-sort="ascending" data-i18n-title="pathPickerSortTitle" title="点击切换排序">
+            <span data-i18n="pathPickerColName">名称</span><span class="pp-sort-ind" aria-hidden="true">↑</span>
+          </button>
+          <button id="pathPickerSortTimeBtn" class="pp-col-time pp-sort-btn" type="button" data-sort-key="mtime" aria-sort="none" data-i18n-title="pathPickerSortTitle" title="点击切换排序">
+            <span data-i18n="pathPickerColTime">修改时间</span><span class="pp-sort-ind" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="pathPickerError" class="pp-error hidden" role="alert"></div>
+        <div id="pathPickerList" class="pp-list"></div>
+      </div>
+    </div>
+    <form method="dialog" class="pp-foot">
+      <button id="pathPickerNativeBtn" class="btn-plain pp-native-btn" type="button" data-i18n="pathPickerUseNative" data-i18n-title="pathPickerUseNativeTitle" title="调用 Windows 系统原生选择框">系统对话框</button>
+      <span id="pathPickerSelection" class="pp-selection"></span>
+      <button id="pathPickerCancelBtn" class="btn-plain" type="submit" value="cancel" data-i18n="cancel">取消</button>
+      <button id="pathPickerOkBtn" class="btn-primary compact" type="button" data-i18n="pathPickerConfirmFolder">选择此目录</button>
+    </form>
+  </dialog>
 
-  <!-- 卸载确认：点「卸载」后弹出，再勾选是否删数据并确认 -->
   <!-- 启动时的性能测试提示：性能参数还没有本机数据时出现 -->
   <div id="perfPromptOverlay" class="overlay hidden">
     <div class="note-card perf-prompt-card" role="dialog" aria-modal="true" aria-labelledby="perfPromptTitle">
@@ -1546,20 +2242,139 @@
 
   <!-- Toast 提示已移入对比树区域 -->
 
-  <script src="js/state.js?v=1.2.0"></script>
-  <script src="js/i18n.js?v=1.2.0.1"></script>
-  <script src="js/util.js?v=1.2.0"></script>
-  <script src="js/theme.js?v=1.2.0"></script>
-  <script src="js/snapshots.js?v=1.2.0"></script>
-  <script src="js/pick.js?v=1.2.0"></script>
-  <script src="js/compare.js?v=1.2.0"></script>
-  <script src="js/scan.js?v=1.2.0"></script>
-  <script src="js/settings.js?v=1.2.0.1"></script>
-  <script src="js/modules.js?v=1.2.0"></script>
-  <script src="js/pending.js?v=1.2.0"></script>
-  <script src="js/migrate.js?v=1.2.0"></script>
-  <script src="js/linkfind.js?v=1.2.0"></script>
-  <script src="js/ai.js?v=1.2.0"></script>
-  <script src="js/app.js?v=1.2.0.1"></script>
+  <!-- AI 协同浮层（仅在外部 AI 驱动界面交互时临时显现，平时 hidden 零占位，支持 popover 置顶于原生 dialog 之上） -->
+  <div id="aiStopBar" class="ai-stop-bar" popover="manual" role="status" aria-live="polite" hidden>
+    <div id="aiStopResizeLeft" class="ai-stop-resize-handle is-left" role="separator" aria-orientation="vertical" tabindex="0" data-resize-edge="left" data-i18n-title="aiStopResizeTitle" data-i18n-aria-label="aiStopResizeAria" title="拖动调整宽度，双击恢复默认" aria-label="拖动调整播控条宽度"></div>
+    <span class="ai-stop-dot" aria-hidden="true"></span>
+    <div id="aiPlayerControls" class="ai-player-controls hidden" role="group" data-i18n-title="aiPlayerControlsTitle" title="回放控制">
+      <button id="aiPrevBtn" class="btn-plain ai-icon-btn" type="button" data-i18n-title="aiPrevStepTitle" title="上一步并暂停回看" aria-label="上一步">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M3.25 3a.75.75 0 0 1 .75.75v8.5a.75.75 0 0 1-1.5 0v-8.5A.75.75 0 0 1 3.25 3zm9.5.85a.65.65 0 0 1 1 .55v7.2a.65.65 0 0 1-1 .55L7.1 8.55a.65.65 0 0 1 0-1.1l5.65-3.6z"/>
+        </svg>
+      </button>
+      <button id="aiPlayPauseBtn" class="btn-plain ai-icon-btn" type="button" aria-pressed="false" data-i18n-title="aiPauseTitle" title="暂停计时并细看" aria-label="暂停或继续">
+        <svg class="ai-ico-pause" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M4.5 3a.75.75 0 0 1 .75.75v8.5a.75.75 0 0 1-1.5 0v-8.5A.75.75 0 0 1 4.5 3zm7 0a.75.75 0 0 1 .75.75v8.5a.75.75 0 0 1-1.5 0v-8.5A.75.75 0 0 1 11.5 3z"/>
+        </svg>
+        <svg class="ai-ico-play hidden" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M4.5 3.1a.65.65 0 0 1 1-.55l7.2 4.9a.65.65 0 0 1 0 1.1l-7.2 4.9a.65.65 0 0 1-1-.55V3.1z"/>
+        </svg>
+      </button>
+      <button id="aiNextBtn" class="btn-plain ai-icon-btn" type="button" data-i18n-title="aiNextStepTitle" title="下一步（逐条查看或跳过等待）" aria-label="下一步">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M12.75 3a.75.75 0 0 1 .75.75v8.5a.75.75 0 0 1-1.5 0v-8.5a.75.75 0 0 1 .75-.75zm-9.5.85L8.9 7.45a.65.65 0 0 1 0 1.1l-5.65 3.6a.65.65 0 0 1-1-.55V4.4a.65.65 0 0 1 1-.55z"/>
+        </svg>
+      </button>
+      <button id="aiSpeedBtn" class="btn-plain ai-bar-btn ai-speed-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="aiSpeedMenu" data-i18n-title="aiSpeedTitle" title="切换演示倍速">
+        <span id="aiSpeedBtnLabel">1x</span>
+        <span class="ai-speed-caret" aria-hidden="true">▴</span>
+      </button>
+    </div>
+    <strong id="aiStopTitle" class="ai-stop-title" data-i18n="aiControlActive">AI 正在操控界面</strong>
+    <span id="aiStepBadge" class="ai-step-badge hidden"></span>
+    <span id="aiStopText" class="ai-stop-text"></span>
+    <button id="aiLogToggleBtn" class="btn-plain ai-bar-btn ai-log-toggle-btn hidden" type="button" aria-expanded="false" aria-controls="aiLogPanel" data-i18n-title="aiLogToggleTitle" title="查看本次会话 AI 操作与解说记录">
+      <span data-i18n="aiLogBtn">记录</span>
+      <span id="aiLogCountBadge" class="ai-log-count-badge">0</span>
+    </button>
+    <button id="aiContinueBtn" class="btn-primary compact ai-bar-btn ai-continue-btn hidden" type="button" data-i18n="aiControlContinue" data-i18n-title="aiControlContinueTitle" title="退出暂停或回看，回到实时进度继续执行">继续</button>
+    <button id="aiStopBtn" class="btn-plain ai-bar-btn ai-stop-btn" type="button" data-i18n="aiStopAction" data-i18n-title="aiStopTitle" title="停止并断开 AI 界面控制 (Esc)">停止操作</button>
+    <button id="aiResumeBtn" class="btn-primary compact ai-bar-btn ai-resume-btn hidden" type="button" data-i18n="aiControlResume">允许恢复</button>
+    <button id="aiCloseBtn" class="btn-plain ai-bar-btn ai-close-btn hidden" type="button" data-i18n="aiControlClose">关闭</button>
+    <button id="aiMinBtn" class="btn-plain ai-icon-btn ai-min-btn" type="button" aria-pressed="false" data-i18n-title="aiControlMinimizeTitle" title="最小化控制条" aria-label="最小化控制条">
+      <svg class="ai-ico-min" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path fill="currentColor" d="M3.25 8a.75.75 0 0 1 .75-.75h8a.75.75 0 0 1 0 1.5H4a.75.75 0 0 1-.75-.75z"/>
+      </svg>
+      <svg class="ai-ico-expand hidden" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M4.5 9.75 8 6.25l3.5 3.5"/>
+      </svg>
+    </button>
+    <div id="aiStepProgress" class="ai-step-progress hidden" aria-hidden="true">
+      <div id="aiStepProgressFill" class="ai-step-progress-fill"></div>
+    </div>
+    <div id="aiStopResizeRight" class="ai-stop-resize-handle is-right" role="separator" aria-orientation="vertical" tabindex="0" data-resize-edge="right" data-i18n-title="aiStopResizeTitle" data-i18n-aria-label="aiStopResizeAria" title="拖动调整宽度，双击恢复默认" aria-label="拖动调整播控条宽度"></div>
+  </div>
+  <div id="aiSpeedMenu" class="ai-speed-menu" popover="manual" role="menu" aria-labelledby="aiSpeedBtn" hidden>
+    <button class="ai-speed-opt" type="button" role="menuitemradio" data-speed="0.5x" aria-checked="false">
+      <span class="ai-speed-opt-val">0.5x</span>
+      <span class="ai-speed-opt-note" data-i18n="aiSpeedNoteSlow">慢速</span>
+    </button>
+    <button class="ai-speed-opt is-active" type="button" role="menuitemradio" data-speed="1x" aria-checked="true">
+      <span class="ai-speed-opt-val">1x</span>
+      <span class="ai-speed-opt-note" data-i18n="aiSpeedNoteNormal">正常</span>
+    </button>
+    <button class="ai-speed-opt" type="button" role="menuitemradio" data-speed="1.5x" aria-checked="false">
+      <span class="ai-speed-opt-val">1.5x</span>
+      <span class="ai-speed-opt-note" data-i18n="aiSpeedNoteFast">较快</span>
+    </button>
+    <button class="ai-speed-opt" type="button" role="menuitemradio" data-speed="2x" aria-checked="false">
+      <span class="ai-speed-opt-val">2x</span>
+      <span class="ai-speed-opt-note" data-i18n="aiSpeedNoteFaster">极快</span>
+    </button>
+  </div>
+  <div id="aiLogPanel" class="ai-log-panel" popover="manual" role="region" aria-labelledby="aiLogPanelTitle" hidden>
+    <div class="ai-log-head">
+      <div class="ai-log-title-wrap">
+        <strong id="aiLogPanelTitle" class="ai-log-panel-title" data-i18n="aiLogTitle">AI 操作记录</strong>
+        <span id="aiLogSessionHint" class="ai-log-session-hint" data-i18n="aiLogEphemeralHint">仅本次会话</span>
+      </div>
+      <div class="ai-log-head-actions">
+        <button id="aiLogChangesOnlyBtn" class="btn-plain ai-log-chip-btn" type="button" aria-pressed="false" data-i18n="aiLogFilterChanges" data-i18n-title="aiLogFilterChangesTitle" title="仅显示点击、输入、拖拽等产生界面改动的操作">仅看改动</button>
+        <button id="aiLogClearBtn" class="btn-plain ai-log-chip-btn" type="button" data-i18n="aiLogClear">清空</button>
+        <button id="aiLogCloseBtn" class="btn-plain settings-close ai-log-close-btn" type="button" data-i18n-title="aiControlClose" title="关闭">✕</button>
+      </div>
+    </div>
+    <div id="aiLogReplayNotice" class="ai-log-replay-notice hidden" role="status" aria-live="polite"></div>
+    <div id="aiLogBody" class="ai-log-body"></div>
+  </div>
+  <div id="aiLogRecallBtn" class="ai-log-recall" popover="manual" role="group" hidden>
+    <button id="aiLogRecallOpenBtn" class="ai-log-recall-open" type="button" aria-controls="aiLogPanel" aria-expanded="false" data-i18n-title="aiLogToggleTitle" title="查看本次会话 AI 操作与解说记录">
+      <span class="ai-log-recall-dot" aria-hidden="true"></span>
+      <span id="aiLogRecallLabel" data-i18n="aiLogRecall">AI 记录</span>
+      <span id="aiLogRecallCount" class="ai-log-count-badge">0</span>
+    </button>
+    <button id="aiLogRecallDismissBtn" class="ai-log-recall-dismiss" type="button" data-i18n-title="aiLogRecallDismissTitle" title="关闭此悬浮入口（下次 AI 操作时再显示）" aria-label="关闭">
+      <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false">
+        <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </div>
+  <div id="aiCursorLayer" class="ai-cursor-layer" popover="manual" aria-hidden="true" hidden>
+    <div id="aiTargetHighlight" class="ai-target-highlight" hidden></div>
+    <div id="aiCursor" class="ai-cursor" hidden>
+      <span id="aiCursorRipple" class="ai-cursor-ripple" aria-hidden="true"></span>
+      <svg class="ai-cursor-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M4 3.2L19.4 11.4L12.6 13.7L9.8 20.5Z" />
+      </svg>
+      <div id="aiCursorBubble" class="ai-cursor-bubble">
+        <span id="aiCursorBadge" class="ai-cursor-badge" data-i18n="aiCursorBadge">AI</span>
+        <div class="ai-cursor-bubble-body">
+          <span id="aiCursorLabel" class="ai-cursor-label"></span>
+          <span id="aiCursorMeta" class="ai-cursor-meta hidden"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/shared/js/state.js?v=1.2.5"></script>
+  <script src="/shared/js/backend_client.js?v=1.2.5"></script>
+  <script src="/shared/js/i18n.js?v=1.2.5"></script>
+  <script src="js/util.js?v=1.2.5"></script>
+  <script src="/shared/js/path_picker.js?v=1.2.5"></script>
+  <script src="js/theme.js?v=1.2.5"></script>
+  <script src="js/snapshots.js?v=1.2.5"></script>
+  <script src="js/pick.js?v=1.2.5"></script>
+  <script src="js/compare.js?v=1.2.5"></script>
+  <script src="js/scan.js?v=1.2.5"></script>
+  <script src="js/settings.js?v=1.2.5"></script>
+  <script src="/shared/js/feedback.js?v=1.2.5"></script>
+  <script src="/shared/js/dirwatch.js?v=1.2.5"></script>
+  <script src="/shared/js/toolpanel.js?v=1.2.5"></script>
+  <script src="js/pending.js?v=1.2.5"></script>
+  <script src="/shared/js/pending_exec.js?v=1.2.5"></script>
+  <script src="/shared/js/migrate.js?v=1.2.5"></script>
+  <script src="/shared/js/linkfind.js?v=1.2.5"></script>
+  <script src="/shared/js/ai_collab.js?v=1.2.5"></script>
+  <script src="/shared/js/app.js?v=1.2.5"></script>
 </body>
 </html>

@@ -648,13 +648,128 @@ def _has_attribute_list(record: bytes) -> bool:
     return any(attr.type_code == 0x20 for attr in iter_attributes(record))
 
 
-def resolve_mft_layout(
-    handle: wintypes.HANDLE, boot: BootInfo
-) -> tuple[list[tuple[int, int]], int, int]:
-    """读 $MFT 基记录 → ``(runs, usable_bytes, record_size)``。
+def _read_mft_bitmap_from_record0(
+    handle: wintypes.HANDLE,
+    boot: BootInfo,
+    record0: bytes,
+    n_records: int,
+) -> bytes | None:
+    """从 $MFT 基记录读取 $BITMAP（0xB0）属性；缺失或异常时返回 None。"""
+    if n_records <= 0 or os.environ.get("WSMC_NO_MFT_BITMAP"):
+        return None
+    from .parse import iter_attributes
 
-    ``usable_bytes`` 已按整记录对齐，供 SharedMemory / bytearray 定长分配。
+    want_bytes = (n_records + 7) // 8
+    try:
+        for attr in iter_attributes(record0):
+            if attr.type_code != 0xB0 or attr.name:
+                continue
+            if not attr.non_resident:
+                if attr.content is not None:
+                    return bytes(attr.content[:want_bytes])
+                return None
+            if not attr.runlist:
+                return None
+            if attr.real_size > 0:
+                want_bytes = min(want_bytes, attr.real_size)
+            bmp_runs = decode_runlist(attr.runlist, boot.cluster_size)
+            if not bmp_runs:
+                return None
+            buf = bytearray()
+            remaining = want_bytes
+            for lcn, length in bmp_runs:
+                if remaining <= 0:
+                    break
+                take = min(length, remaining)
+                if take <= 0:
+                    continue
+                if lcn < 0:
+                    buf.extend(bytes(take))
+                else:
+                    # 读盘按扇区对齐，再截断到所需字节数
+                    bps = max(512, boot.bytes_per_sector)
+                    aligned = ((take + bps - 1) // bps) * bps
+                    aligned = min(aligned, length)
+                    raw = read_at(handle, lcn * boot.cluster_size, aligned)
+                    buf.extend(raw[:take])
+                remaining -= take
+            return bytes(buf) if buf else None
+    except Exception:  # noqa: BLE001 - 位图不可读时无缝回退全表读
+        return None
+    return None
+
+
+def filter_jobs_by_bitmap(
+    jobs: list[tuple[int, int, int]],
+    bitmap: bytes | None,
+    rec_size: int,
+    *,
+    min_skip_bytes: int = 16 * 1024 * 1024,
+) -> list[tuple[int, int, int]]:
+    """借助 $MFT $BITMAP 跳过大段连续空闲记录区段，减少无效读盘 IO。
+
+    只裁掉宽度不少于 ``min_skip_bytes`` 且按 8 条记录对齐的全零区段，
+    同时保留首段系统元数据（前 1 MiB 永不跳过），位图未覆盖的尾部也保守保留。
     """
+    if not jobs or not bitmap or rec_size <= 0:
+        return jobs
+    # 按 1 MiB（128 字节位图 = 1024 条记录）对齐网格扫描，仅在连续全零宽度达到
+    # min_skip_bytes 时才跳过，既不被碎片边界错位废掉，也不切碎顺序预读流。
+    unit_bmp_bytes = max(1, (1024 * 1024) // (rec_size * 8))
+    unit_bytes = unit_bmp_bytes * 8 * rec_size
+    min_skip = max(unit_bytes, int(min_skip_bytes))
+    bmp_len = len(bitmap)
+    out: list[tuple[int, int, int]] = []
+
+    for blob_off, disk_off, length in jobs:
+        if length < min_skip:
+            out.append((blob_off, disk_off, length))
+            continue
+        job_end = blob_off + length
+        cur_keep_lo = blob_off
+        pos = ((blob_off + unit_bytes - 1) // unit_bytes) * unit_bytes
+        while pos + unit_bytes <= job_end:
+            blk_idx = pos // unit_bytes
+            if blk_idx == 0:
+                pos += unit_bytes
+                continue
+            b_lo = blk_idx * unit_bmp_bytes
+            b_hi = b_lo + unit_bmp_bytes
+            if b_hi > bmp_len:
+                break
+            if not any(bitmap[b_lo:b_hi]):
+                zero_start = pos
+                pos += unit_bytes
+                while pos + unit_bytes <= job_end:
+                    nxt_idx = pos // unit_bytes
+                    nb_lo = nxt_idx * unit_bmp_bytes
+                    nb_hi = nb_lo + unit_bmp_bytes
+                    if nb_hi > bmp_len or any(bitmap[nb_lo:nb_hi]):
+                        break
+                    pos += unit_bytes
+                if pos - zero_start >= min_skip:
+                    if zero_start > cur_keep_lo:
+                        out.append(
+                            (
+                                cur_keep_lo,
+                                disk_off + (cur_keep_lo - blob_off),
+                                zero_start - cur_keep_lo,
+                            )
+                        )
+                    cur_keep_lo = pos
+            else:
+                pos += unit_bytes
+        if job_end > cur_keep_lo:
+            out.append(
+                (cur_keep_lo, disk_off + (cur_keep_lo - blob_off), job_end - cur_keep_lo)
+            )
+    return out
+
+
+def resolve_mft_layout_with_bitmap(
+    handle: wintypes.HANDLE, boot: BootInfo
+) -> tuple[list[tuple[int, int]], int, int, bytes | None]:
+    """读 $MFT 基记录 → ``(runs, usable_bytes, record_size, bitmap)``。"""
     rec_size = boot.record_size
     mft_offset = boot.mft_lcn * boot.cluster_size
     first = bytearray(rec_size)
@@ -662,13 +777,27 @@ def resolve_mft_layout(
     apply_usa(first, boot.bytes_per_sector)
     if first[0:4] != b"FILE":
         raise MftIoError("MFT record 0 magic is not FILE")
-    if _has_attribute_list(bytes(first)):
+    rec0_bytes = bytes(first)
+    if _has_attribute_list(rec0_bytes):
         raise MftIoError("$MFT uses ATTRIBUTE_LIST; runlist may be split")
-    runs = _find_nonresident_data_runs(bytes(first), boot.cluster_size)
+    runs = _find_nonresident_data_runs(rec0_bytes, boot.cluster_size)
     if not runs:
         raise MftIoError("$MFT DATA runlist not found")
     total_est = sum(length for _lcn, length in runs if length > 0)
     usable = (total_est // rec_size) * rec_size
+    n_records = usable // rec_size if rec_size else 0
+    bitmap = _read_mft_bitmap_from_record0(handle, boot, rec0_bytes, n_records)
+    return runs, usable, rec_size, bitmap
+
+
+def resolve_mft_layout(
+    handle: wintypes.HANDLE, boot: BootInfo
+) -> tuple[list[tuple[int, int]], int, int]:
+    """读 $MFT 基记录 → ``(runs, usable_bytes, record_size)``。
+
+    ``usable_bytes`` 已按整记录对齐，供 SharedMemory / bytearray 定长分配。
+    """
+    runs, usable, rec_size, _bmp = resolve_mft_layout_with_bitmap(handle, boot)
     return runs, usable, rec_size
 
 

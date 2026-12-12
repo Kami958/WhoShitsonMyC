@@ -18,10 +18,36 @@ class WindowMixin:
 
         防抖在调用方完成（保持 15 秒不变再调）。尺寸未变则不写盘。
         """
-        if not store.get_remember_window_size():
+        # 绑定外部唯一后端时不以本进程可能过期的内存缓存预判，由后端按最新权威配置决定是否落盘
+        has_backend = (
+            getattr(self, "_backend", None) is not None
+            or getattr(self, "_backend_port", 0) > 0
+        )
+        if not has_backend and not store.get_remember_window_size():
             return {"ok": True, "saved": False, "remember_window_size": False}
         try:
-            w, h = store.set_window_size(int(width), int(height), persist=True)
+            iw, ih = int(width), int(height)
+        except (TypeError, ValueError) as exc:
+            return {"error": i18n.t(
+                f"保存窗口大小失败：{exc}",
+                f"Failed to save window size: {exc}",
+            )}
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch(
+                "settings.set_window_size", {"width": iw, "height": ih}
+            )
+            return dict(res.get("data") or {"ok": bool(res.get("ok"))})
+        if getattr(self, "_backend_port", 0) > 0:
+            st, body = self._post_backend_json(
+                "/api/cmd/settings.set_window_size",
+                {"width": iw, "height": ih},
+                timeout=1.5,
+            )
+            if st == 200 and body.get("ok"):
+                return dict(body.get("data") or {"ok": True})
+        try:
+            w, h = store.set_window_size(iw, ih, persist=True)
         except (TypeError, ValueError) as exc:
             return {"error": i18n.t(
                 f"保存窗口大小失败：{exc}",
@@ -41,7 +67,12 @@ class WindowMixin:
         侧栏开合的一次性窗口伸缩也会触发本函数，防抖后落的是终态宽度，
         再经 ``wingeom.to_stored_width`` 归一化回「展开态宽度」，不会逐次漂移。
         """
-        if not store.get_remember_window_size():
+        # 绑定外部唯一后端时不以本进程可能过期的内存缓存预判，由后端按最新权威配置决定是否落盘
+        has_backend = (
+            getattr(self, "_backend", None) is not None
+            or getattr(self, "_backend_port", 0) > 0
+        )
+        if not has_backend and not store.get_remember_window_size():
             return
         try:
             w, h = int(width), int(height)
@@ -66,18 +97,34 @@ class WindowMixin:
             pending = self._pending_window_size
             self._window_size_timer = None
             self._pending_window_size = None
-        if not pending or not store.get_remember_window_size():
+        has_backend = (
+            getattr(self, "_backend", None) is not None
+            or getattr(self, "_backend_port", 0) > 0
+        )
+        if not pending or (not has_backend and not store.get_remember_window_size()):
             return
         w, h = pending
         try:
-            # 存的是「侧栏展开时的宽度」：收起态补回侧栏宽，保证开合不漂移
-            stored_w = wingeom.to_stored_width(
-                w,
-                panel_open=store.get_tool_panel_open(),
-                panel_width=store.get_tool_panel_width(),
-            )
-            store.set_window_size(stored_w, h, persist=True)
-            applog.info(f"window size saved: {w}x{h} (stored width {stored_w})")
+            backend = getattr(self, "_backend", None)
+            if backend is not None and hasattr(backend, "scheduler"):
+                backend.scheduler.dispatch(
+                    "settings.set_window_size", {"width": w, "height": h}
+                )
+            elif getattr(self, "_backend_port", 0) > 0:
+                self._post_backend_json(
+                    "/api/cmd/settings.set_window_size",
+                    {"width": w, "height": h},
+                    timeout=1.5,
+                )
+            else:
+                # 存的是「侧栏展开时的宽度」：收起态补回侧栏宽，保证开合不漂移
+                stored_w = wingeom.to_stored_width(
+                    w,
+                    panel_open=store.get_tool_panel_open(),
+                    panel_width=store.get_tool_panel_width(),
+                )
+                store.set_window_size(stored_w, h, persist=True)
+            applog.info(f"window size saved: {w}x{h}")
         except Exception as exc:  # noqa: BLE001
             applog.warn(f"save window size failed: {exc}")
 

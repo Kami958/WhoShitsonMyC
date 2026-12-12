@@ -74,10 +74,10 @@ def _warn_missing_webview2() -> None:
     )
     title = i18n.t("缺少 WebView2 运行时", "WebView2 runtime missing")
     try:
-        import ctypes
+        from core.win_env import show_message_box
 
         # MB_OK | MB_ICONWARNING
-        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30)
+        show_message_box(msg, title, 0x30)
     except Exception:  # noqa: BLE001
         applog.warn(f"WebView2 missing (MessageBox failed): {msg}")
     try:
@@ -237,11 +237,11 @@ def _warn_webview_start_failed() -> None:
     msg = _webview_start_failed_message()
     title = i18n.t("无法启动窗口", "Cannot start the window")
     try:
-        import ctypes
-
         if os.name == "nt":
+            from core.win_env import show_message_box
+
             # MB_OK | MB_ICONWARNING
-            ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30)
+            show_message_box(msg, title, 0x30)
         else:
             applog.warn(msg)
     except Exception:  # noqa: BLE001 - 提示框失败也只能记日志
@@ -315,11 +315,11 @@ def _warn_ui_server_failed(port: int) -> None:
     )
     title = i18n.t("界面服务未能启动", "Interface service did not start")
     try:
-        import ctypes
-
         if os.name == "nt":
+            from core.win_env import show_message_box
+
             # MB_OK | MB_ICONWARNING
-            ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30)
+            show_message_box(msg, title, 0x30)
         else:
             applog.warn(msg)
     except Exception:  # noqa: BLE001 - 提示框失败也只能记日志

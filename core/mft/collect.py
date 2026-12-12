@@ -1,13 +1,21 @@
-"""把各段结果收成一张紧凑表：流式收集器与共享内存收口。"""
+"""把各段结果收成一张紧凑表：流式收集器与零拷贝缓冲收口。"""
 
 from __future__ import annotations
 
 import threading
 import time
-from multiprocessing import Pool, shared_memory
+
 from .pack import CompactMftTable, CompactNames, _META_SIZE, _chunk_ranges
 from .procs import _MAX_PROCS, choose_mft_procs
-from .worker import Cancel, Progress, _serial_to_compact, _worker_parse_range, close_parse_pool
+from .worker import (
+    Cancel,
+    InProcBuffer,
+    Progress,
+    ThreadParsePool,
+    _serial_to_compact,
+    _worker_parse_range,
+    close_parse_pool,
+)
 
 
 class _ByteCoverage:
@@ -75,12 +83,12 @@ class StreamingCompactCollector:
 
     def __init__(
         self,
-        shm: shared_memory.SharedMemory,
+        shm: InProcBuffer,
         shm_size: int,
         rec_size: int,
         *,
         workers: int,
-        pool: Pool | None = None,
+        pool: ThreadParsePool | None = None,
         bytes_per_sector: int = 0,
         cluster_size: int = 4096,
         progress: Progress | None = None,
@@ -108,7 +116,7 @@ class StreamingCompactCollector:
             self._pool = pool
             self._own_pool = False
         elif nw > 1 and len(self._ranges) > 1:
-            self._pool = Pool(processes=nw)
+            self._pool = ThreadParsePool(workers=nw)
             self._own_pool = True
         else:
             self._pool = None
@@ -235,14 +243,14 @@ class StreamingCompactCollector:
 
 
 def collect_compact_from_shared_memory(
-    shm: shared_memory.SharedMemory,
+    shm: InProcBuffer,
     shm_size: int,
     rec_size: int,
     *,
     workers: int | None = None,
     progress: Progress | None = None,
     cancel: Cancel | None = None,
-    pool: Pool | None = None,
+    pool: ThreadParsePool | None = None,
     bytes_per_sector: int = 0,
     cluster_size: int = 4096,
     timer: object | None = None,
@@ -297,7 +305,7 @@ def collect_compact_from_shared_memory(
                 mv.release()
 
     own_pool = pool is None
-    active: Pool | None = pool
+    active: ThreadParsePool | None = pool
     bps = max(0, int(bytes_per_sector))
     try:
         tasks = [
@@ -305,7 +313,7 @@ def collect_compact_from_shared_memory(
             for start, end in ranges
         ]
         if active is None:
-            active = Pool(processes=nw)
+            active = ThreadParsePool(workers=nw)
 
         full_meta = bytearray(n * _META_SIZE)
         all_names = CompactNames()

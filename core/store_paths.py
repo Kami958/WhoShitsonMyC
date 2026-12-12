@@ -145,106 +145,10 @@ def migrate_data_root(
 
 
 def is_rotational_drive(drive_letter: str | None = None) -> bool | None:
-    """粗测盘符是否为机械盘（Windows SeekPenalty）。
+    """粗测盘符是否为机械盘（统一委托 ``core.win_env.is_rotational_drive``）。"""
+    from .win_env import is_rotational_drive as _win_is_rotational_drive
 
-    Args:
-        drive_letter: ``'C'`` / ``'C:'`` / ``None``。``None`` 时查系统盘。
-
-    Returns:
-        True: 旋转介质（HDD）
-        False: 非旋转（SSD/NVMe 等）
-        None: 无法判断（非 Windows / 查询失败）
-    """
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        if drive_letter:
-            letter = drive_letter.strip().rstrip(":\\/").upper()
-            if len(letter) != 1 or not ("A" <= letter <= "Z"):
-                return None
-            root = letter + ":"
-        else:
-            sys_dir = ctypes.create_unicode_buffer(260)
-            if not kernel32.GetSystemDirectoryW(sys_dir, 260):
-                return None
-            root = os.path.splitdrive(sys_dir.value)[0]
-            if not root:
-                return None
-        volume_path = "\\\\.\\" + root.rstrip("\\/")
-
-        GENERIC_READ = 0x80000000
-        FILE_SHARE_READ = 0x00000001
-        FILE_SHARE_WRITE = 0x00000002
-        OPEN_EXISTING = 3
-        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-        handle = kernel32.CreateFileW(
-            volume_path,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            0,
-            None,
-        )
-        if handle == INVALID_HANDLE_VALUE or handle is None:
-            handle = kernel32.CreateFileW(
-                volume_path,
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                0,
-                None,
-            )
-        if handle == INVALID_HANDLE_VALUE or handle is None:
-            return None
-
-        try:
-            # IOCTL_STORAGE_QUERY_PROPERTY + StorageDeviceSeekPenaltyProperty
-            IOCTL = 0x002D1400
-
-            class STORAGE_PROPERTY_QUERY(ctypes.Structure):
-                _fields_ = [
-                    ("PropertyId", wintypes.DWORD),
-                    ("QueryType", wintypes.DWORD),
-                    ("AdditionalParameters", ctypes.c_byte * 1),
-                ]
-
-            class DEVICE_SEEK_PENALTY_DESCRIPTOR(ctypes.Structure):
-                _fields_ = [
-                    ("Version", wintypes.DWORD),
-                    ("Size", wintypes.DWORD),
-                    ("IncursSeekPenalty", wintypes.BOOLEAN),
-                ]
-
-            query = STORAGE_PROPERTY_QUERY()
-            query.PropertyId = 7  # StorageDeviceSeekPenaltyProperty
-            query.QueryType = 0
-            seek = DEVICE_SEEK_PENALTY_DESCRIPTOR()
-            returned = wintypes.DWORD(0)
-            ok = kernel32.DeviceIoControl(
-                handle,
-                IOCTL,
-                ctypes.byref(query),
-                ctypes.sizeof(query),
-                ctypes.byref(seek),
-                ctypes.sizeof(seek),
-                ctypes.byref(returned),
-                None,
-            )
-            if not ok:
-                return None
-            return bool(seek.IncursSeekPenalty)
-        finally:
-            kernel32.CloseHandle(handle)
-    except Exception:  # noqa: BLE001 - 启发式失败则退回默认
-        return None
+    return _win_is_rotational_drive(drive_letter)
 
 
 def _is_rotational_system_drive() -> bool | None:
@@ -266,13 +170,10 @@ def default_scan_workers() -> int:
 
 
 def _same_dir(a: str, b: str) -> bool:
-    """两路径是否同一目录（规范化后比较）。"""
-    try:
-        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(
-            os.path.abspath(b)
-        )
-    except OSError:
-        return False
+    """两路径是否同一目录（规范化后比较，委托 ``core.fs_paths.same_path``）。"""
+    from .fs_paths import same_path
+
+    return same_path(a, b)
 
 
 def _file_size(path: str) -> int:
@@ -423,8 +324,10 @@ def migrate_snapshots(
             result["failed"] += 1
             result["errors"].append(f"{name}: {type(exc).__name__}")
             continue
+        from .fs_paths import is_reparse_point
+
         is_file = _stat.S_ISREG(entry.st_mode)
-        is_dir = _stat.S_ISDIR(entry.st_mode) and not os.path.islink(src)
+        is_dir = _stat.S_ISDIR(entry.st_mode) and not is_reparse_point(src)
         if is_file and is_snapshot_filename(name):
             jobs.append((name, src, os.path.join(dst_dir, name)))
             continue

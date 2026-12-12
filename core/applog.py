@@ -67,6 +67,10 @@ _min_level_explicit: bool = False
 _configured = False
 # 路径脱敏：默认开。由设置项同步；设置未写明时可读环境变量。
 _sanitize_enabled: bool = True
+# CLI JSON 模式下禁止把纯文本日志镜像到 stderr，避免破坏结构化错误输出。
+_stderr_mirror_suppressed: bool = False
+# 进程内实时日志监听回调（如短命扫描子进程实时转发到父进程）
+_listeners: list[Any] = []
 
 LOGGER_NAME = "wsmc"
 _logger = logging.getLogger(LOGGER_NAME)
@@ -127,15 +131,20 @@ class _MemoryHandler(logging.Handler):
             tb = getattr(record, "wsmc_traceback", None) or (record.exc_text or "")
             with _lock:
                 _seq += 1
-                _entries.append(
-                    {
-                        "id": _seq,
-                        "ts": float(record.created or time.time()),
-                        "level": level,
-                        "message": msg,
-                        "traceback": tb,
-                    }
-                )
+                entry = {
+                    "id": _seq,
+                    "ts": float(record.created or time.time()),
+                    "level": level,
+                    "message": msg,
+                    "traceback": tb,
+                }
+                _entries.append(entry)
+                listeners = list(_listeners)
+            for fn in listeners:
+                try:
+                    fn(entry)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception:  # noqa: BLE001
             self.handleError(record)
 
@@ -187,9 +196,18 @@ def _resolve_min_level_from_env() -> str:
 
 
 def _should_mirror_stderr() -> bool:
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) or _stderr_mirror_suppressed:
         return False
     return _LEVEL_RANK[get_min_level()] <= _LEVEL_RANK["DEBUG"]
+
+
+def set_stderr_mirror_suppressed(suppressed: bool) -> None:
+    """控制是否抑制源码模式下的 stderr 日志镜像（供 CLI --json 保持 stderr 纯净）。"""
+    global _stderr_mirror_suppressed
+    _ensure_configured()
+    with _lock:
+        _stderr_mirror_suppressed = bool(suppressed)
+        _apply_level_locked()
 
 
 def _ensure_configured() -> None:
@@ -211,8 +229,10 @@ def _apply_level_locked() -> None:
     _logger.setLevel(py_level)
     _memory_handler.setLevel(py_level)
     has_stderr = _stderr_handler in _logger.handlers
-    want_stderr = (not getattr(sys, "frozen", False)) and (
-        _LEVEL_RANK[level_name] <= _LEVEL_RANK["DEBUG"]
+    want_stderr = (
+        (not getattr(sys, "frozen", False))
+        and (not _stderr_mirror_suppressed)
+        and (_LEVEL_RANK[level_name] <= _LEVEL_RANK["DEBUG"])
     )
     if want_stderr and not has_stderr:
         _logger.addHandler(_stderr_handler)
@@ -313,7 +333,10 @@ def collect_env_summary() -> str:
 
             stat = MEMORYSTATUSEX()
             stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+            k32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+            if k32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 total_gb = stat.ullTotalPhys / (1024 ** 3)
                 avail_gb = stat.ullAvailPhys / (1024 ** 3)
                 parts.append(f"ram_total_gb={total_gb:.1f}")
@@ -475,6 +498,56 @@ def get_entries(limit: int | None = None) -> list[dict[str, Any]]:
     if limit is not None and limit > 0 and len(items) > limit:
         items = items[-int(limit) :]
     return items
+
+
+def add_listener(fn: Any) -> None:
+    """注册进程内实时日志监听回调（用于扫描子进程回传日志）。"""
+    if not callable(fn):
+        return
+    with _lock:
+        if fn not in _listeners:
+            _listeners.append(fn)
+
+
+def remove_listener(fn: Any) -> None:
+    """注销进程内实时日志监听回调。"""
+    with _lock:
+        try:
+            _listeners.remove(fn)
+        except ValueError:
+            pass
+
+
+def ingest_external(
+    level: str,
+    message: str,
+    *,
+    traceback_text: str = "",
+    ts: float | None = None,
+) -> None:
+    """将短命子进程上报的日志合入主进程内存缓冲（遵循主进程等级门槛与脱敏设置）。"""
+    global _seq
+    _ensure_configured()
+    lv = _parse_level(level, "INFO")
+    if not is_enabled(lv):
+        return
+    text = str(message or "").strip() or "(empty)"
+    tb = str(traceback_text or "")
+    if get_sanitize_enabled():
+        text = sanitize(text)
+        if tb:
+            tb = sanitize(tb)
+    with _lock:
+        _seq += 1
+        _entries.append(
+            {
+                "id": _seq,
+                "ts": float(ts) if ts else time.time(),
+                "level": lv,
+                "message": text,
+                "traceback": tb,
+            }
+        )
 
 
 def clear() -> int:

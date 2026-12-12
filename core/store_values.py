@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math as _math
 import os
 import re
 from . import wingeom
@@ -16,6 +17,19 @@ def _clamp_mft_procs(n: int) -> int:
     return max(_MFT_PROCS_MIN, min(_MFT_PROCS_MAX, int(n)))
 
 
+_CLI_CONFIRM_TIMEOUT_DEFAULT = 180
+_CLI_CONFIRM_TIMEOUT_MIN = 15
+_CLI_CONFIRM_TIMEOUT_MAX = 600
+
+
+def _clamp_cli_confirm_timeout(val) -> int:
+    """外部 CLI 确认弹窗超时秒数（15–600 秒，默认 180 秒）。"""
+    n = _as_int(val)
+    if n is None:
+        return _CLI_CONFIRM_TIMEOUT_DEFAULT
+    return max(_CLI_CONFIRM_TIMEOUT_MIN, min(_CLI_CONFIRM_TIMEOUT_MAX, n))
+
+
 
 def _parse_bool(raw: str) -> bool | None:
     s = raw.strip().lower()
@@ -27,7 +41,7 @@ def _parse_bool(raw: str) -> bool | None:
 
 
 def _yaml_quote(val: str) -> str:
-    """简单双引号转义，供路径/字符串写入 YAML。"""
+    """简单双引号转义，供路径/字符串写入 YAML（清除非常规行分隔符防截行）。"""
     s = (
         str(val)
         .replace("\\", "\\\\")
@@ -35,6 +49,9 @@ def _yaml_quote(val: str) -> str:
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\n", "\\n")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+        .replace("\x85", " ")
     )
     return f'"{s}"'
 
@@ -84,83 +101,18 @@ def _yaml_unquote(val: str) -> str:
     return "".join(out)
 
 
-def _normalize_model_options(raw) -> list[str]:
-    """模型 id 列表：接受 list，或逗号/换行分隔字符串。"""
-    items: list = []
-    if isinstance(raw, list):
-        items = raw
-    elif raw is None:
-        items = []
-    else:
-        text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
-        if "," in text and "\n" not in text.strip():
-            items = text.split(",")
-        else:
-            items = re.split(r"[\n,]+", text)
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        s = str(item or "").strip()
-        if not s or s in seen:
-            continue
-        seen.add(s)
-        out.append(s)
-        if len(out) >= 500:
-            break
-    return out
-
-
-def _model_options_to_yaml(opts: list[str]) -> str:
-    return ",".join(_normalize_model_options(opts))
-
-
-def _default_enabled_tools() -> list[str]:
-    """默认启用的 tool 名（与 modules.ai.tools 目录一致）。"""
-    try:
-        from modules.ai.tools import default_enabled_tools
-
-        return list(default_enabled_tools())
-    except Exception:
-        return ["propose_pending_delete"]
-
-
-def _normalize_enabled_tools(raw, *, legacy_tools_enabled=None) -> list[str]:
-    """收成合法已启用 tool 列表。
-
-    - ``raw`` 为 list/逗号串时按目录过滤
-    - ``raw is None`` 且 ``legacy_tools_enabled is False`` → 空列表
-    - ``raw is None`` 否则 → 默认全部目录 tool
-    """
-    try:
-        from modules.ai.tools import normalize_enabled_tools, default_enabled_tools
-    except Exception:
-        # 极早期导入失败时的兜底
-        if raw is None:
-            if legacy_tools_enabled is False:
-                return []
-            return ["propose_pending_delete"]
-        if isinstance(raw, str):
-            return [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
-        if isinstance(raw, (list, tuple)):
-            return [str(x).strip() for x in raw if str(x or "").strip()]
-        return []
-
-    if raw is None:
-        if legacy_tools_enabled is False:
-            return []
-        return list(default_enabled_tools())
-    return list(normalize_enabled_tools(raw))
-
-
-def _enabled_tools_to_yaml(names: list[str]) -> str:
-    return ",".join(_normalize_enabled_tools(names if names is not None else []))
-
-
 def _normalize_delete_blacklist(raw) -> list[dict[str, str]]:
     """删除黑名单：委托 core.fs_delete，避免 store 膨胀正则细节。"""
     from core.fs_delete import normalize_delete_blacklist
 
     return normalize_delete_blacklist(raw)
+
+
+def _default_delete_blacklist() -> list[dict[str, str]]:
+    """预置默认删除保护白名单：委托 core.fs_delete 动态按系统环境变量生成。"""
+    from core.fs_delete import default_delete_blacklist
+
+    return default_delete_blacklist()
 
 
 def _delete_blacklist_to_yaml(entries: list) -> str:
@@ -205,6 +157,32 @@ def _pinned_snapshots_to_yaml(paths: list) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+def _normalize_snapshot_order(raw) -> list[str]:
+    """手动快照顺序列表：复用置顶快照的路径去空白与大小写不敏感去重规则。"""
+    return _normalize_pinned_snapshots(raw)
+
+
+def _snapshot_order_to_yaml(paths: list) -> str:
+    """手动快照顺序列表序列化为 JSON 字符串。"""
+    import json
+
+    data = _normalize_snapshot_order(paths)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+_VALID_SNAPSHOT_SORTS = frozenset(
+    {"time-desc", "time-asc", "name-asc", "name-desc", "manual"}
+)
+
+
+def _normalize_snapshot_sort(raw) -> str:
+    """快照排序模式：time-desc|time-asc|name-asc|name-desc|manual；非法值回落 time-desc。"""
+    v = str(raw or "").strip().lower()
+    if v in _VALID_SNAPSHOT_SORTS:
+        return v
+    return "time-desc"
+
+
 def _normalize_theme(raw: str) -> str:
     """主题偏好：light|dark|auto；非法值回落 light。"""
     v = str(raw or "").strip().lower()
@@ -240,11 +218,11 @@ def resolve_theme(preference: str) -> str:
 
 
 def _normalize_ui_hover_group_min(raw) -> int:
-    """悬停分组框最少行数阈值：0-50 收拢，非法回落 2。"""
+    """悬停分组框最少行数阈值：0-50 收拢，非法回落默认值 10。"""
     try:
         n = int(raw)
     except (TypeError, ValueError):
-        return 2
+        return 10
     return max(0, min(50, n))
 
 
@@ -289,23 +267,6 @@ def _normalize_snapshot_dir(raw: str | None) -> str:
     return os.path.abspath(os.path.expanduser(s))
 
 
-def _normalize_cleanup_max_depth(val, default: int | None = None) -> int:
-    """收成合法清理深度；失败用 default 或内置默认。"""
-    fb = (
-        int(_AI_DEFAULTS["cleanup_max_depth"])
-        if default is None
-        else int(default)
-    )
-    n = _as_int(val, None)
-    if n is None:
-        return fb
-    if n < _AI_CLEANUP_DEPTH_MIN:
-        return _AI_CLEANUP_DEPTH_MIN
-    if n > _AI_CLEANUP_DEPTH_MAX:
-        return _AI_CLEANUP_DEPTH_MAX
-    return n
-
-
 def _as_bool(val, default: bool | None = None) -> bool | None:
     """把配置值收成 bool；无法识别时返回 default。
 
@@ -322,16 +283,29 @@ def _as_bool(val, default: bool | None = None) -> bool | None:
 
 
 def _as_int(val, default: int | None = None) -> int | None:
-    """把配置值收成 int；失败返回 default。"""
+    """把配置值收成 int（兼容有限整值浮点如 180.0）；失败返回 default。"""
     if isinstance(val, bool):
         return default
     if isinstance(val, int):
         return val
+    if isinstance(val, float):
+        if not _math.isfinite(val) or not val.is_integer():
+            return default
+        return int(val)
     if val is None:
         return default
+    s = str(val).strip()
+    if not s:
+        return default
     try:
-        return int(str(val).strip())
-    except (TypeError, ValueError):
+        return int(s)
+    except ValueError:
+        try:
+            f = float(s)
+            if _math.isfinite(f) and f.is_integer():
+                return int(f)
+        except ValueError:
+            pass
         return default
 
 
@@ -475,20 +449,206 @@ def _perf_tests_from_yaml(text) -> dict:
     return out
 
 
-# 清理深度允许范围（防手滑）
-_AI_CLEANUP_DEPTH_MIN, _AI_CLEANUP_DEPTH_MAX = 1, 8
+_UI_VERSIONS = ("v2", "v1")
+_UI_TREE_STYLES = ("segmented", "card", "breadcrumb", "spotlight", "columns", "legacy")
+_UI_TREE_ANIMS = ("accordion", "stagger", "none")
+_UI_COLOR_KEYS = ("accent", "grow", "shrink", "surface", "app_bg")
+_UI_RADIUS_VALUES = ("compact", "default", "round")
+_UI_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_UI_PRESET_MAX = 20
 
 
-_AI_DEFAULTS: dict = {
-    "enabled": False,
-    "base_url": "https://api.openai.com/v1",
-    "model": "",
-    "api_key": "",
-    "extra_prompt": "",
-    "consented": False,
-    "model_options": [],
-    # AI 清理：从起点往下展开的最大层数（seed 为 0）
-    "cleanup_max_depth": 3,
-    # 用户启用的 tool 名列表（逗号 YAML）；空列表 = 不注入任何 tool
-    "enabled_tools": None,  # None = 默认启用目录内全部 tool
-}
+def _normalize_ui_version(val) -> str:
+    """界面版本：v2（新版）| v1（经典旧版），默认 v2。"""
+    s = str(val or "").strip().lower()
+    return s if s in _UI_VERSIONS else "v2"
+
+
+def _is_valid_ui_tree_style(val) -> bool:
+    """值是否为 6 个正式语义对比树风格之一（大小写不敏感）。"""
+    return isinstance(val, str) and val.strip().lower() in _UI_TREE_STYLES
+
+
+def _normalize_ui_tree_style(val) -> str:
+    """对比树展示风格：segmented/card/breadcrumb/spotlight/columns/legacy，默认 segmented（分段汇总）。"""
+    s = str(val or "").strip().lower()
+    return s if s in _UI_TREE_STYLES else "segmented"
+
+
+def _has_invalid_preset_tree_style(val) -> bool:
+    """检测预设列表中是否存在非合法语义名的 ui_tree_style 字段。"""
+    import json
+
+    if not val:
+        return False
+    if isinstance(val, list):
+        raw_list = val
+    else:
+        try:
+            raw_list = json.loads(str(val))
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(raw_list, list):
+        return False
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        cfg = item.get("config")
+        if isinstance(cfg, dict) and "ui_tree_style" in cfg:
+            if not _is_valid_ui_tree_style(cfg.get("ui_tree_style")):
+                return True
+    return False
+
+
+def _normalize_ui_tree_anim(val) -> str:
+    """对比树展开动效：accordion/stagger/none，默认 accordion。"""
+    s = str(val or "").strip().lower()
+    return s if s in _UI_TREE_ANIMS else "accordion"
+
+
+def _normalize_ui_anim_speed(val) -> float:
+    """动效时长倍率：0.25 ~ 2.5，默认 1.0（拦截 NaN 与 Infinity）。"""
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return 1.0
+    if not _math.isfinite(n):
+        return 1.0
+    return round(max(0.25, min(2.5, n)), 2)
+
+
+def _normalize_ui_colors(val) -> dict[str, str]:
+    """自定义界面色值与圆角覆写（合法 HEX 色或圆角枚举；空 dict 表示全默认）。"""
+    import json
+
+    if not val:
+        return {}
+    if isinstance(val, dict):
+        obj = val
+    else:
+        try:
+            obj = json.loads(str(val))
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k in _UI_COLOR_KEYS:
+        raw = str(obj.get(k) or "").strip()
+        if raw and _UI_HEX_RE.match(raw):
+            out[k] = raw.lower()
+    rad = str(obj.get("radius") or "").strip().lower()
+    if rad in _UI_RADIUS_VALUES and rad != "default":
+        out["radius"] = rad
+    return out
+
+
+def _ui_colors_to_yaml(data: dict | None) -> str:
+    """把自定义色值序列化为单行 JSON，空时返回空串。"""
+    import json
+
+    norm = _normalize_ui_colors(data)
+    if not norm:
+        return ""
+    return json.dumps(norm, ensure_ascii=False, separators=(",", ":"))
+
+
+def _normalize_ui_preset_config(cfg) -> dict:
+    """规范单条 UI 预设内的配置字典。"""
+    if not isinstance(cfg, dict):
+        return {}
+    out: dict = {}
+    if "theme" in cfg:
+        out["theme"] = _normalize_theme(cfg.get("theme"))
+    if "ui_version" in cfg:
+        out["ui_version"] = _normalize_ui_version(cfg.get("ui_version"))
+    if "ui_custom_titlebar" in cfg:
+        b = _as_bool(cfg.get("ui_custom_titlebar"))
+        if b is not None:
+            out["ui_custom_titlebar"] = b
+    if "ui_tree_style" in cfg:
+        out["ui_tree_style"] = _normalize_ui_tree_style(cfg.get("ui_tree_style"))
+    if "ui_tree_anim" in cfg:
+        out["ui_tree_anim"] = _normalize_ui_tree_anim(cfg.get("ui_tree_anim"))
+    if "ui_reduce_motion" in cfg:
+        b = _as_bool(cfg.get("ui_reduce_motion"))
+        if b is not None:
+            out["ui_reduce_motion"] = b
+    if "ui_anim_speed" in cfg:
+        out["ui_anim_speed"] = _normalize_ui_anim_speed(cfg.get("ui_anim_speed"))
+    for bk in (
+        "ui_parent_row_bg",
+        "ui_parent_row_dim",
+        "ui_parent_sep",
+        "ui_tree_guide",
+        "ui_hover_group_outline",
+    ):
+        if bk in cfg:
+            b = _as_bool(cfg.get(bk))
+            if b is not None:
+                out[bk] = b
+    if "ui_hover_group_min" in cfg:
+        out["ui_hover_group_min"] = _normalize_ui_hover_group_min(cfg.get("ui_hover_group_min"))
+    if "ui_colors" in cfg:
+        out["ui_colors"] = _normalize_ui_colors(cfg.get("ui_colors"))
+    return out
+
+
+def _normalize_ui_presets(val) -> list[dict]:
+    """解析并校验自定义 UI 预设列表（最多保留 20 条）。"""
+    import json
+
+    if not val:
+        return []
+    if isinstance(val, list):
+        raw_list = val
+    else:
+        try:
+            raw_list = json.loads(str(val))
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()[:48]
+        name = (
+            str(item.get("name") or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\u2028", " ")
+            .replace("\u2029", " ")
+            .replace("\x85", " ")
+            .strip()[:40]
+        )
+        if not pid or not name or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        try:
+            updated_at = int(item.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            updated_at = 0
+        out.append(
+            {
+                "id": pid,
+                "name": name,
+                "updated_at": max(0, updated_at),
+                "config": _normalize_ui_preset_config(item.get("config")),
+            }
+        )
+        if len(out) >= _UI_PRESET_MAX:
+            break
+    return out
+
+
+def _ui_presets_to_yaml(data: list | None) -> str:
+    """把 UI 预设列表序列化为单行 JSON，空列表返回空串。"""
+    import json
+
+    norm = _normalize_ui_presets(data)
+    if not norm:
+        return ""
+    return json.dumps(norm, ensure_ascii=False, separators=(",", ":"))

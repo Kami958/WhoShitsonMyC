@@ -14,12 +14,17 @@
 
 from __future__ import annotations
 
+import ctypes
 import queue
 import threading
-from multiprocessing import Pool, shared_memory
-from multiprocessing import TimeoutError as MpTimeoutError
+import time
 
-from .pack import CompactMftTable, CompactNames, FoldNames, _META_SIZE
+from .pack import (
+    CompactMftTable,
+    CompactNames,
+    DirectFoldChunk,
+    DirectMftColumns,
+)
 from .volume import (
     _read_jobs_concurrent,
     close_handle,
@@ -28,13 +33,21 @@ from .volume import (
     read_at_into,
     read_segments_overlapped,
 )
-from .worker import Cancel, Progress, _worker_parse_range
+from .worker import (
+    Cancel,
+    InProcBuffer,
+    Progress,
+    ThreadParsePool,
+    _worker_parse_direct,
+    open_inproc_buffer_view,
+)
 
 _SENTINEL = object()
-# 每块缓冲大小。两块同时在手，所以实际占用是这个数的两倍。
-# 从 128MB 降到 64MB 会多一倍派发次数，但实测 256MB 降到 128MB 没有变慢，
-# 这里再减半，是否仍不变慢要以同段交替实测为准。
-DEFAULT_SLOT_BYTES = 64 * 1024 * 1024
+_SKIP_BLOCK = object()
+# 多槽细块环形缓冲：4 × 16 MiB = 64 MiB（比旧 2 × 64 MiB 省一半内存，
+# 且首块读完立刻开解，按实际线程数切细避免高核空转）。
+DEFAULT_SLOT_BYTES = 16 * 1024 * 1024
+DEFAULT_SLOT_COUNT = 4
 _CHUNK_RECORDS = 15000
 _TASK_TIMEOUT_S = 120.0
 
@@ -95,17 +108,17 @@ def chunk_record_ranges(
 
 
 class ChunkedMftReader:
-    """读线程填槽、收集线程收结果的流水线。"""
+    """读线程填多槽环形缓冲、解析线程直写列数组、收集线程 O(1) 汇集的流水线。"""
 
     def __init__(
         self,
         *,
-        shm: shared_memory.SharedMemory,
+        shm: InProcBuffer,
         slot_bytes: int,
         n_records: int,
         rec_size: int,
         drive_letter: str,
-        pool: Pool,
+        pool: ThreadParsePool,
         workers: int,
         read_threads: int | None = None,
         bytes_per_sector: int = 0,
@@ -113,7 +126,8 @@ class ChunkedMftReader:
         progress: Progress | None = None,
         cancel: Cancel | None = None,
         timer: object | None = None,
-        chunk_records: int = _CHUNK_RECORDS,
+        chunk_records: int | None = None,
+        bitmap: bytes | None = None,
     ) -> None:
         self._shm = shm
         self._slot_bytes = slot_bytes
@@ -129,13 +143,23 @@ class ChunkedMftReader:
         self._progress = progress
         self._cancel = cancel
         self._timer = timer
-        self._chunk_records = max(1, int(chunk_records))
-        self._slots = [_ChunkSlot(), _ChunkSlot()]
+        self._bitmap = bitmap
+        self._num_slots = max(2, shm.size // max(1, slot_bytes))
+        # 按实际工作线程数动态切分每块，确保高核 CPU 全部核心满载无空转
+        if chunk_records is not None:
+            self._chunk_records = max(1, int(chunk_records))
+        else:
+            block_recs = max(1, slot_bytes // max(1, rec_size))
+            target_slices = max(self._workers * 2, 4)
+            self._chunk_records = max(512, (block_recs + target_slices - 1) // target_slices)
+        self._slots = [_ChunkSlot() for _ in range(self._num_slots)]
         self._lock = threading.Lock()
         self._q: queue.Queue = queue.Queue()
         self._err: BaseException | None = None
         self._stop = threading.Event()
         self._done_recs = 0
+        # 生产级纯读盘墙钟耗时累计（不含等待解析释放槽位的时间）
+        self.read_io_seconds: float = 0.0
         # 默认逐段同步读；置 WSMC_OVERLAPPED=1 且在固态上才走异步提交
         self._overlapped = prefer_overlapped_read(drive_letter)
 
@@ -148,45 +172,70 @@ class ChunkedMftReader:
 
     def _clear_gaps(
         self,
+        shm_mv: memoryview,
         base: int,
         segs: list[tuple[int, int, int]],
         block_bytes: int,
     ) -> None:
-        """清零本块未被读取任务覆盖的区间。
-
-        稀疏 run 的字节没有读取任务，槽复用时里面还是上一块的旧数据；
-        不清零会让解析进程把上一块的记录当成本块的有效记录。
-        """
+        """就地清零本块未被读取任务覆盖的区间，零临时 bytes 分配。"""
         if block_bytes <= 0:
             return
         covered = sorted(
             (min(off, block_bytes), min(off + length, block_bytes))
             for off, _disk, length in segs
         )
+
+        def _zero(lo_off: int, hi_off: int) -> None:
+            ln = hi_off - lo_off
+            if ln <= 0:
+                return
+            sub = shm_mv[base + lo_off : base + hi_off]
+            try:
+                c_arr = (ctypes.c_char * ln).from_buffer(sub)
+                ctypes.memset(ctypes.addressof(c_arr), 0, ln)
+                del c_arr
+            finally:
+                sub.release()
+
         pos = 0
         for lo, hi in covered:
             if hi <= pos:
                 continue
             if lo > pos:
-                self._shm.buf[base + pos : base + lo] = bytes(lo - pos)
+                _zero(pos, lo)
             pos = hi
         if pos < block_bytes:
-            self._shm.buf[base + pos : base + block_bytes] = bytes(
-                block_bytes - pos
-            )
+            _zero(pos, block_bytes)
 
-    def _read_loop(self, blocks: list[list[tuple[int, int, int]]]) -> None:
+    def _read_loop(
+        self,
+        blocks: list[list[tuple[int, int, int]]],
+        columns: DirectMftColumns,
+    ) -> None:
         span_start = getattr(self._timer, "span_start", None)
         span_end = getattr(self._timer, "span_end", None)
         handle = None
+        num_slots = self._num_slots
         try:
+            t_io0 = time.perf_counter()
             handle = open_volume(self._drive, overlapped=self._overlapped)
+            self.read_io_seconds += time.perf_counter() - t_io0
             if span_start:
                 span_start("mft_read")
             for k, segs in enumerate(blocks):
                 if self._stop.is_set():
                     raise InterruptedError("cancelled")
-                slot = self._slots[k % 2]
+                ranges = self._block_ranges(k)
+                if not ranges:
+                    continue
+                # 整块被位图过滤掉时零读盘、零派发，直接推进进度
+                if not segs:
+                    skipped_recs = ranges[-1][1] - ranges[0][0]
+                    self._q.put((_SKIP_BLOCK, skipped_recs))
+                    continue
+
+                slot_idx = k % num_slots
+                slot = self._slots[slot_idx]
                 while not slot.free.wait(0.2):
                     if self._stop.is_set() or (
                         self._cancel and self._cancel()
@@ -195,19 +244,16 @@ class ChunkedMftReader:
                 if self._stop.is_set():
                     raise InterruptedError("cancelled")
                 slot.free.clear()
-                ranges = self._block_ranges(k)
-                if not ranges:
-                    slot.free.set()
-                    continue
-                base = (k % 2) * self._slot_bytes
+                base = slot_idx * self._slot_bytes
                 block_first = (k * self._slot_bytes) // self._rec
                 block_bytes = min(
                     self._slot_bytes, self._n * self._rec - k * self._slot_bytes
                 )
-                self._clear_gaps(base, segs, block_bytes)
                 with self._lock:
                     slot.pending = len(ranges)
-                with memoryview(self._shm.buf) as shm_mv:
+                t_io0 = time.perf_counter()
+                with open_inproc_buffer_view(self._shm.name) as shm_mv:
+                    self._clear_gaps(shm_mv, base, segs, block_bytes)
                     if self._overlapped:
                         read_segments_overlapped(
                             handle,
@@ -217,8 +263,6 @@ class ChunkedMftReader:
                             cancel=self._cancel,
                         )
                     elif self._read_threads > 1 and len(segs) > 1:
-                        # 多线程读同一块内的各段。实测固态盘上这么做反而更慢，
-                        # 默认值是 1；用户手动调大时才走这条分支。
                         _read_jobs_concurrent(
                             self._drive,
                             shm_mv,
@@ -233,11 +277,10 @@ class ChunkedMftReader:
                     else:
                         for off, disk_off, length in segs:
                             read_at_into(handle, disk_off, shm_mv, base + off, length)
+                self.read_io_seconds += time.perf_counter() - t_io0
                 for first_rec, last_rec in ranges:
                     if self._cancel and self._cancel():
                         raise InterruptedError("cancelled")
-                    # 解析进程按“段首记录号”折算偏移，因此这里要给段在槽内的
-                    # 基址，而不是槽基址；否则除块首段外都会读到前面一段的数据
                     seg_base = base + (first_rec - block_first) * self._rec
                     args = (
                         self._shm.name,
@@ -248,8 +291,10 @@ class ChunkedMftReader:
                         self._rec,
                         self._bps,
                         self._cluster,
+                        columns,
+                        self._bitmap,
                     )
-                    ar = self._pool.apply_async(_worker_parse_range, (args,))
+                    ar = self._pool.apply_async(_worker_parse_direct, (args,))
                     self._q.put((slot, ar))
         except BaseException as exc:  # noqa: BLE001
             self._err = exc
@@ -263,7 +308,7 @@ class ChunkedMftReader:
     # ---- 收集 ---------------------------------------------------
 
     def run(self, jobs: list[tuple[int, int, int]]) -> CompactMftTable:
-        """读满全部块并收齐解析结果，返回紧凑表。"""
+        """读满全部块并收齐解析结果，返回携带直通列的紧凑表。"""
         n = self._n
         if n <= 0:
             return CompactMftTable(n_records=0, meta=b"", names=CompactNames())
@@ -275,9 +320,8 @@ class ChunkedMftReader:
         span_start = getattr(self._timer, "span_start", None)
         span_end = getattr(self._timer, "span_end", None)
 
-        full_meta = bytearray(n * _META_SIZE)
-        # 名字行逐段折进定长数组，段对象用完即丢，不再拼成整表名字表
-        all_names = FoldNames()
+        columns = DirectMftColumns.allocate(n)
+        fold_chunks: list[DirectFoldChunk] = []
         all_links: list[tuple[int, str]] = []
         all_tags: list[tuple[int, int]] = []
         done = 0
@@ -286,7 +330,7 @@ class ChunkedMftReader:
 
         reader = threading.Thread(
             target=self._read_loop,
-            args=(blocks,),
+            args=(blocks, columns),
             name="mft-chunk-reader",
             daemon=True,
         )
@@ -299,26 +343,44 @@ class ChunkedMftReader:
                 if item is _SENTINEL:
                     break
                 slot, ar = item
+                if slot is _SKIP_BLOCK:
+                    done += int(ar)
+                    if self._progress is not None:
+                        self._progress(done, n)
+                    continue
                 waited = 0.0
                 while True:
                     try:
-                        start, meta, names, link_targets, tags = ar.get(timeout=1.0)
+                        (
+                            _start,
+                            count,
+                            fold_chunk,
+                            link_targets,
+                            tags,
+                            ext_bases,
+                            ext_attrs,
+                            size_overflow,
+                        ) = ar.get(timeout=1.0)
                         break
-                    except MpTimeoutError:
+                    except TimeoutError:
                         waited += 1.0
                         if self._cancel and self._cancel():
                             raise InterruptedError("cancelled")
                         if waited >= _TASK_TIMEOUT_S:
                             raise TimeoutError("解析任务迟迟没有返回")
-                off = start * _META_SIZE
-                full_meta[off : off + len(meta)] = meta
-                if len(names):
-                    all_names.add(names)
+                if fold_chunk is not None:
+                    fold_chunks.append(fold_chunk)
                 if link_targets:
                     all_links.extend(link_targets)
                 if tags:
                     all_tags.extend(tags)
-                done += len(meta) // _META_SIZE
+                if ext_bases:
+                    columns.base_of.update(ext_bases)
+                if ext_attrs:
+                    columns.ext_attrs.extend(ext_attrs)
+                if size_overflow:
+                    columns.size_overflow = True
+                done += count
                 if self._progress is not None:
                     self._progress(done, n)
                 with self._lock:
@@ -339,8 +401,11 @@ class ChunkedMftReader:
             self._progress(n, n)
         return CompactMftTable(
             n_records=n,
-            meta=bytes(full_meta),
-            fold=all_names,
+            meta=b"",
+            names=CompactNames(),
+            fold=None,
             link_targets=all_links,
             reparse_tags=all_tags,
+            columns=columns,
+            fold_chunks=fold_chunks,
         )

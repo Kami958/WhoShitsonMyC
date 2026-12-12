@@ -3,6 +3,21 @@
 
 // ---- 工具函数 ----
 
+/** 路径比对用归一化键：统一反斜杠、去末尾多余斜杠（保留盘符根如 c:\）并转小写。 */
+function normWinPathKey(p) {
+  const s = String(p || "").trim().replace(/\//g, "\\");
+  if (!s) return "";
+  if (/^[a-zA-Z]:\\*$/.test(s)) return `${s.slice(0, 2).toLowerCase()}\\`;
+  return s.replace(/\\+$/, "").toLowerCase();
+}
+
+/** 两个 Windows 路径是否等价（忽略分隔符与大小写差异）。 */
+function sameWinPath(a, b) {
+  const ka = normWinPathKey(a);
+  const kb = normWinPathKey(b);
+  return !!ka && ka === kb;
+}
+
 /** 把字节数格式化为易读字符串（不带符号）。 */
 /**
  * 快照列表里显示的那个数字，要跟当前口径走。
@@ -85,6 +100,15 @@ function fmtElapsed(sec) {
   return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
 }
 
+/** 扫描阶段耗时：避免 <0.1s 被四舍五入成 0 秒，中文采用紧凑排版减少换行。 */
+function fmtStageSec(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return LANG === "zh" ? "0秒" : "0s";
+  if (s < 0.1) return LANG === "zh" ? "<0.1秒" : "<0.1s";
+  const txt = fmtElapsed(s);
+  return LANG === "zh" ? txt.replace(/\s+/g, "") : txt;
+}
+
 function $(sel) { return document.querySelector(sel); }
 
 /** 由扫描根 + 相对路径拼出完整 Windows 路径。 */
@@ -110,17 +134,19 @@ async function copyText(text) {
   }
 }
 
-/** 弹出提示。普通提示自动消失，错误提示保持显示，直到用户点击关闭按钮。 */
+/** 弹出提示。普通/警告/错误提示均默认按长度自动消失，传 sticky/duration:0 可常驻。 */
 // ---- Toast 提示 ----
 // 普通提示：2 秒起，超过 15 字每多 2 字加 1 秒，最多 20 秒。
 // 警告提示：5 秒起，超过 15 字每多 2 字加 1 秒，最多 30 秒。
-// 错误提示：常驻，只能手动关闭。
-// 起始时长和上限可以在设置页「界面」页签调整，字数阈值和步长固定。
+// 错误提示：10 秒起，超过 15 字每多 2 字加 1 秒，最多 30 秒（支持 sticky/duration:0 常驻）。
+// 普通与警告的起始时长和上限可以在设置页「界面」页签调整，字数阈值和步长固定。
 const TOAST_TIMING = {
   infoBase: 2000,
   infoMax: 20000,
   warnBase: 5000,
   warnMax: 30000,
+  errorBase: 10000,
+  errorMax: 30000,
   longText: 15,
   step: 2,
 };
@@ -151,8 +177,18 @@ function _toastKind(type) {
 }
 
 function _toastDuration(text, kind) {
-  const base = kind === "warn" ? TOAST_TIMING.warnBase : TOAST_TIMING.infoBase;
-  const max = kind === "warn" ? TOAST_TIMING.warnMax : TOAST_TIMING.infoMax;
+  const base =
+    kind === "error"
+      ? TOAST_TIMING.errorBase
+      : kind === "warn"
+      ? TOAST_TIMING.warnBase
+      : TOAST_TIMING.infoBase;
+  const max =
+    kind === "error"
+      ? TOAST_TIMING.errorMax
+      : kind === "warn"
+      ? TOAST_TIMING.warnMax
+      : TOAST_TIMING.infoMax;
   const extra = Math.max(0, String(text || "").length - TOAST_TIMING.longText);
   const add = Math.floor(extra / TOAST_TIMING.step) * 1000;
   return Math.min(max, base + add);
@@ -182,6 +218,7 @@ function _dismissToast(el) {
   if (el._toastRaf) cancelAnimationFrame(el._toastRaf);
   if (el._toastRO) el._toastRO.disconnect();
   el.classList.add("toast-leaving");
+  _syncToastClear();
   setTimeout(() => {
     const slot = el.parentElement;
     if (slot && slot.classList.contains("toast-slot")) slot.remove();
@@ -212,14 +249,16 @@ function _startToastTimer(el) {
     el._toastRaf = requestAnimationFrame(tick);
   };
   el._toastRaf = requestAnimationFrame(tick);
-  el.addEventListener("mouseenter", () => {
-    paused = true;
-    last = performance.now();
-  });
-  el.addEventListener("mouseleave", () => {
-    paused = false;
-    last = performance.now();
-  });
+  if (!el._toastNoHoverPause) {
+    el.addEventListener("mouseenter", () => {
+      paused = true;
+      last = performance.now();
+    });
+    el.addEventListener("mouseleave", () => {
+      paused = false;
+      last = performance.now();
+    });
+  }
   if (typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(() => _syncToastRing(el));
     ro.observe(el);
@@ -235,24 +274,37 @@ function hideToast() {
   _syncToastClear();
 }
 
-/** 同步“清除全部”按钮：提示超过 4 条时显示。 */
+/** 同步“清除全部”按钮：活跃提示超过 4 条时显示。 */
 function _syncToastClear() {
   const stack = $("#toastStack");
   const btn = $("#toastClearBtn");
   if (!stack || !btn) return;
-  btn.classList.toggle("hidden", stack.children.length <= 4);
+  const alive = stack.querySelectorAll(".toast:not(.toast-leaving)").length;
+  btn.classList.toggle("hidden", alive <= 4);
+}
+
+function _recordToastToAppLog(text, kind, opts) {
+  if (!text || (opts && opts.noLog)) return;
+  try {
+    const api = typeof state !== "undefined" && state && state.api;
+    if (!api || typeof api.append_app_log !== "function") return;
+    const level = kind === "error" ? "ERROR" : kind === "warn" ? "WARN" : "INFO";
+    Promise.resolve(api.append_app_log(level, text, "toast")).catch(() => {});
+  } catch (_) {}
 }
 
 /**
  * 显示一条提示。
  * 第二个参数可以是布尔值（兼容旧调用），也可以是 "info"、"warn"、"error"。
+ * 可选第三参 opts：{ durationMs, duration, sticky, persist, noHoverPause, noLog }。
  */
-function toast(msg, type = "info") {
+function toast(msg, type = "info", opts = null) {
   const text = String(msg == null ? "" : msg).trim();
-  if (!text) return;
-  const stack = $("#toastStack");
-  if (!stack) return;
+  if (!text) return null;
   const kind = _toastKind(type);
+  _recordToastToAppLog(text, kind, opts);
+  const stack = $("#toastStack");
+  if (!stack) return null;
   const el = document.createElement("div");
   el.className = `toast toast-${kind}`;
   el.setAttribute("role", kind === "error" ? "alert" : "status");
@@ -261,18 +313,35 @@ function toast(msg, type = "info") {
   textEl.className = "toast-text";
   textEl.textContent = text;
   el.appendChild(textEl);
-  if (kind === "error") {
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "toast-close";
-    closeBtn.type = "button";
-    closeBtn.setAttribute("aria-label", t("close"));
-    closeBtn.title = t("close");
-    closeBtn.textContent = "✕";
-    closeBtn.addEventListener("click", () => _dismissToast(el));
-    el.appendChild(closeBtn);
-  }
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "toast-close";
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", t("close"));
+  closeBtn.title = t("close");
+  closeBtn.innerHTML =
+    '<svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">' +
+    '<path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  closeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    _dismissToast(el);
+  });
+  el.appendChild(closeBtn);
   el._toastKind = kind;
-  el._toastDuration = kind === "error" ? 0 : _toastDuration(text, kind);
+  el._toastNoHoverPause = !!(opts && opts.noHoverPause);
+  const isSticky =
+    !!(opts && (opts.sticky === true || opts.persist === true)) ||
+    (opts && (opts.duration === 0 || opts.durationMs === 0));
+  const rawDur =
+    opts && opts.durationMs != null
+      ? Number(opts.durationMs)
+      : opts && opts.duration != null
+      ? Number(opts.duration)
+      : NaN;
+  el._toastDuration = isSticky
+    ? 0
+    : Number.isFinite(rawDur) && rawDur > 0
+    ? rawDur
+    : _toastDuration(text, kind);
   const slot = document.createElement("div");
   slot.className = "toast-slot";
   slot.appendChild(el);
@@ -287,9 +356,10 @@ function toast(msg, type = "info") {
   void el.offsetWidth;
   _syncToastRing(el);
   el.classList.add("toast-enter");
-  if (kind !== "error") _startToastTimer(el);
+  if (el._toastDuration > 0) _startToastTimer(el);
   stack.scrollTop = stack.scrollHeight;
   _syncToastClear();
+  return el;
 }
 
 /** 显示一条警告提示。 */

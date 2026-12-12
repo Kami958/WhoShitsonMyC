@@ -1,0 +1,43 @@
+{
+  "name": "whoshitsonmyc",
+  "version": "1.0.0",
+  "description": "Lightweight zero-dependency CLI client for WhoShitsOnMyC Windows disk space analyzer.",
+  "type": "module",
+  "bin": {
+    "wsmc": "./bin/wsmc.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "skills/"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Kami958/WhoShitsonMyC.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/Kami958/WhoShitsonMyC",
+  "bugs": {
+    "url": "https://github.com/Kami958/WhoShitsonMyC/issues"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "sync-skill": "node scripts/sync-skill.mjs sync",
+    "prepack": "node scripts/sync-skill.mjs sync",
+    "postpack": "node scripts/sync-skill.mjs clean"
+  },
+  "keywords": [
+    "windows",
+    "disk",
+    "space",
+    "mft",
+    "snapshot",
+    "cli",
+    "whoshitsonmyc"
+  ],
+  "license": "GPL-3.0-only",
+  "dependencies": {}
+}

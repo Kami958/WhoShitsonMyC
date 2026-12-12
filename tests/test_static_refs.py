@@ -25,7 +25,7 @@ import pathlib
 import re
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-ROOTS = ("core", "app", "modules", "tests")
+ROOTS = ("core", "backend", "app", "cli", "tests")
 
 # 语法里没有绑定语句、但运行时确实存在的名字。
 IMPLICIT_NAMES = {
@@ -268,18 +268,17 @@ def test_delete_only_through_guard():
 
 # ---- 界面文案键：代码引用的键必须在两份语言里都存在 ----
 
-_I18N_JS = REPO_ROOT / "web" / "js" / "i18n.js"
-_INDEX_HTML = REPO_ROOT / "web" / "index.html"
-_WEB_JS = REPO_ROOT / "web" / "js"
+_FRONTEND_DIRS = ("web", "web_v2")
+_SHARED_DIR = "web_shared"
 
 
 def _i18n_keys() -> tuple[set[str], set[str]]:
-    """读出中英两段的键集合。
+    """读出公共业务层 ``web_shared/js/i18n.js`` 中英两段的键集合。
 
     文案表的结构是 ``const I18N = { zh: {...}, en: {...} }``，两段各占一半，
     因此按 ``en: {`` 的位置切开分别取键。
     """
-    text = _I18N_JS.read_text(encoding="utf-8")
+    text = (REPO_ROOT / _SHARED_DIR / "js" / "i18n.js").read_text(encoding="utf-8")
     split = text.index("  en: {")
     zh = set(re.findall(r"^    ([A-Za-z0-9_]+):", text[:split], re.M))
     en = set(re.findall(r"^    ([A-Za-z0-9_]+):", text[split:], re.M))
@@ -287,28 +286,41 @@ def _i18n_keys() -> tuple[set[str], set[str]]:
 
 
 def _used_i18n_keys() -> dict[str, set[str]]:
-    """收集界面上用到的文案键，按来源分组，方便报错时指出是哪个文件。"""
+    """收集经典壳、新版壳与公共业务层用到的文案键，按来源分组。"""
     used: dict[str, set[str]] = {}
-    html = _INDEX_HTML.read_text(encoding="utf-8")
-    keys: set[str] = set()
-    for attr in ("data-i18n", "data-i18n-title", "data-i18n-placeholder"):
-        keys |= set(re.findall(r'%s="([^"]+)"' % attr, html))
-    used["index.html"] = keys
-    for path in sorted(_WEB_JS.glob("*.js")):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        keys = set(re.findall(r't\(\s*"([A-Za-z0-9_]+)"', text))
-        if keys:
-            used[path.name] = keys
+    for web_root in _FRONTEND_DIRS:
+        base = REPO_ROOT / web_root
+        html_path = base / "index.html"
+        if html_path.is_file():
+            html = html_path.read_text(encoding="utf-8")
+            keys: set[str] = set()
+            for attr in ("data-i18n", "data-i18n-title", "data-i18n-placeholder", "data-i18n-aria-label"):
+                keys |= set(re.findall(r'%s="([^"]+)"' % attr, html))
+            used[f"{web_root}/index.html"] = keys
+        js_dir = base / "js"
+        if js_dir.is_dir():
+            for path in sorted(js_dir.rglob("*.js")):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                keys = set(re.findall(r'(?<![A-Za-z0-9_$.])t\(\s*"([A-Za-z0-9_]+)"', text))
+                if keys:
+                    used[str(path.relative_to(REPO_ROOT)).replace("\\", "/")] = keys
+    shared_js = REPO_ROOT / _SHARED_DIR / "js"
+    if shared_js.is_dir():
+        for path in sorted(shared_js.rglob("*.js")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            keys = set(re.findall(r'(?<![A-Za-z0-9_$.])t\(\s*"([A-Za-z0-9_]+)"', text))
+            if keys:
+                used[str(path.relative_to(REPO_ROOT)).replace("\\", "/")] = keys
     return used
 
 
 def test_language_tables_have_same_keys():
     """中文与英文必须一一对应，少一条那一侧就会把键名直接显示到界面上。"""
     zh, en = _i18n_keys()
-    assert zh, "中文文案表没读到任何键"
-    assert en, "英文文案表没读到任何键"
-    assert not (zh - en), "只在中文里有：%s" % sorted(zh - en)[:10]
-    assert not (en - zh), "只在英文里有：%s" % sorted(en - zh)[:10]
+    assert zh, f"{_SHARED_DIR} 中文文案表没读到任何键"
+    assert en, f"{_SHARED_DIR} 英文文案表没读到任何键"
+    assert not (zh - en), f"{_SHARED_DIR} 只在中文里有：%s" % sorted(zh - en)[:10]
+    assert not (en - zh), f"{_SHARED_DIR} 只在英文里有：%s" % sorted(en - zh)[:10]
 
 
 def test_used_i18n_keys_exist():
@@ -317,10 +329,64 @@ def test_used_i18n_keys_exist():
     真实事故：一次批量删文案的脚本按行首键名匹配，把后面一整片键连带删掉，
     语法检查与全部测试都通过，但界面上那一片文字全变成了键名。
     """
-    zh, _en = _i18n_keys()
     missing: list[str] = []
+    zh, _en = _i18n_keys()
     for source, keys in _used_i18n_keys().items():
         for key in sorted(keys):
             if key not in zh:
                 missing.append("%s 用到 %s" % (source, key))
     assert not missing, "文案表里没有这些键：" + "、".join(missing)
+
+
+def test_frontend_index_local_asset_links_exist():
+    """web/index.html 与 web_v2/index.html 引用的本地 script/link 资源文件必须真实存在。"""
+    missing: list[str] = []
+    for web_root in _FRONTEND_DIRS:
+        html_path = REPO_ROOT / web_root / "index.html"
+        html = html_path.read_text(encoding="utf-8")
+        refs = re.findall(r'<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)="([^"]+)"', html, re.I)
+        assert refs, f"{web_root}/index.html 未匹配到任何资源引用"
+        for raw in refs:
+            clean = raw.split("?", 1)[0].split("#", 1)[0].strip()
+            if not clean or clean.startswith(("http://", "https://", "data:", "//")):
+                continue
+            if clean.startswith("/shared/"):
+                target = REPO_ROOT / _SHARED_DIR / clean[len("/shared/"):]
+            elif clean.startswith("/v2/"):
+                target = REPO_ROOT / "web_v2" / clean[len("/v2/"):]
+            elif clean.startswith("/"):
+                target = REPO_ROOT / "web" / clean.lstrip("/")
+            else:
+                target = REPO_ROOT / web_root / clean
+            if not target.is_file():
+                missing.append(f"{web_root}/index.html -> {raw} (缺失 {target.relative_to(REPO_ROOT)})")
+    assert not missing, "前端 index.html 存在断链：\n" + "\n".join(missing)
+
+
+def test_no_duplicate_shared_js_in_ui_shells():
+    """web/js 与 web_v2/js 中不得保留与 web_shared/js 同名的重复副本。"""
+    shared_js_dir = REPO_ROOT / _SHARED_DIR / "js"
+    shared_names = {p.name for p in shared_js_dir.glob("*.js")}
+    expected_shared = {
+        "state.js",
+        "backend_client.js",
+        "i18n.js",
+        "path_picker.js",
+        "pending_exec.js",
+        "linkfind.js",
+        "dirwatch.js",
+        "migrate.js",
+        "ai_collab.js",
+        "toolpanel.js",
+        "app.js",
+    }
+    assert expected_shared.issubset(shared_names), (
+        f"web_shared/js 缺少预期公共脚本: {sorted(expected_shared - shared_names)}"
+    )
+    dups: list[str] = []
+    for web_root in _FRONTEND_DIRS:
+        shell_js_dir = REPO_ROOT / web_root / "js"
+        for p in sorted(shell_js_dir.glob("*.js")):
+            if p.name in shared_names:
+                dups.append(f"{web_root}/js/{p.name}")
+    assert not dups, "UI 壳中仍残留公共层重复脚本：\n" + "\n".join(dups)

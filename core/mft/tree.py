@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 from array import array
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
+import itertools
 
 from ..models import Entry
 from ..snapshot import EntryRow
@@ -48,7 +49,7 @@ OnBatch = Callable[[list[EntryRow]], None]
 OnLink = Callable[[str, int, str], None]
 
 # 流式写库时每批行数（与 SnapshotWriter 批大小同量级）
-_ON_BATCH_SIZE = 10_000
+_ON_BATCH_SIZE = 20_000
 
 # 8 字节有符号数组的取值上限。损坏的记录可能报出接近 2^64 的大小，
 # 多条累加更是必溢，到了这里就夹住。
@@ -211,7 +212,8 @@ def _build_from_base(
         assert isinstance(data_size, (list, array))
         assert isinstance(mtime, (list, array))
         assert isinstance(reparse_tag, (list, array))
-        assert isinstance(link_target, list)
+        assert isinstance(link_target, (list, dict))
+        _lt_is_dict = isinstance(link_target, dict)
 
         def _alive(m: int) -> bool:
             return 0 <= m < len(live) and bool(live[m])  # type: ignore[arg-type]
@@ -229,6 +231,8 @@ def _build_from_base(
             return int(reparse_tag[m] or 0)  # type: ignore[index]
 
         def _ltarget(m: int) -> str:
+            if _lt_is_dict:
+                return link_target.get(m, "")  # type: ignore[union-attr]
             return link_target[m]  # type: ignore[index]
 
         def _asize(m: int) -> int | None:
@@ -283,10 +287,11 @@ def _build_from_base(
         return name_arr[sid] if sid < len(name_arr) else ""
 
     is_dir_arr_sid = bytearray([0, 1])
-    mtime_arr_sid = array("q", [0, int(root_mtime)])
+    mtime_arr_sid = array("I", [0, max(0, min(0xFFFFFFFF, int(root_mtime or 0)))])
     file_size_arr = array("q", [0, 0])
     rtag_sid_arr = array("I", [0, 0])  # 按 sid 索引（BFS 时从 mft 号查值转过来）
-    ltarget_sid_arr: list[str] = ["", ""]  # 同 rtag：链接目标按 sid 索引
+    # 链接目标极稀疏（全盘通常仅数百条），用稀疏字典代替全长列表省下 ~8 MB
+    ltarget_sid_map: dict[int, str] = {}
     # 实际占用：-1 = 未记录。用紧凑数组，百万级条目下每条只占 8 字节。
     # 根初值也是未记录：子项全都未记录时，根不能记成 0。
     actual_sid_arr = array("q", [0, -1])
@@ -329,10 +334,13 @@ def _build_from_base(
             else:
                 name_arr.append(cname)
             is_dir_arr_sid.append(1 if c_is_dir else 0)
-            mtime_arr_sid.append(int(_mtime(child_mft) or 0))
+            mt_val = int(_mtime(child_mft) or 0)
+            mtime_arr_sid.append(mt_val if 0 <= mt_val <= 0xFFFFFFFF else (0 if mt_val < 0 else 0xFFFFFFFF))
             file_size_arr.append(_clamp_size(fsize))
             rtag_sid_arr.append(int(_rtag(child_mft) or 0))
-            ltarget_sid_arr.append(_ltarget(child_mft))
+            lt = _ltarget(child_mft)
+            if lt:
+                ltarget_sid_map[sid] = lt
             a = _asize(child_mft)
             actual_sid_arr.append(-1 if a is None else _clamp_size(a))
 
@@ -340,45 +348,43 @@ def _build_from_base(
                 primary_sid[child_mft] = sid
                 q.append(child_mft)
 
+    primary_sid.clear()
+    expanded.clear()
+
     if _span_end:
         _span_end("mft_tree_bfs")
 
-    # 反向一遍上卷：sid 递增保证子 > 父
+    # 反向一遍原地上卷：sid 递增保证子 > 父；文件节点无子节点故值不变，省去整份副本数组
     if _span_start:
         _span_start("mft_tree_agg")
-    acc = array("q", file_size_arr)  # 文件=自身大小；目录先 0 再累加
     for sid in range(next_id - 1, 0, -1):
-        if is_dir_arr_sid[sid]:
-            # 目录自身 file_size 为 0；acc 仅来自子
-            pass
         ps = parent_sid_arr[sid]
         if ps:
             # 损坏记录可能报出接近上限的大小，多条累加起来会撞穿 8 字节有符号数组；
             # 到了上限就夹住，至少不把整次 MFT 扫描维回目录遍历
-            total = acc[ps] + acc[sid]
-            acc[ps] = total if total < _SIZE_MAX else _SIZE_MAX
-    total_size = acc[1] if next_id > 1 else 0
+            total = file_size_arr[ps] + file_size_arr[sid]
+            file_size_arr[ps] = total if total < _SIZE_MAX else _SIZE_MAX
+    total_size = file_size_arr[1] if next_id > 1 else 0
     if _span_end:
         _span_end("mft_tree_agg")
 
-    # 实际占用单独一遍：未记录的条目不能当 0 参与累加，否则合计偏小且难辨认。
+    # 实际占用单独原地上卷：未记录的条目不能当 0 参与累加，否则合计偏小且难辨认。
     # 目录初值也是未记录，第一个有值的子项进来才变成数字。
     if _span_start:
         _span_start("mft_tree_agg_actual")
-    acc_actual = array("q", actual_sid_arr)
     for sid in range(next_id - 1, 0, -1):
         ps = parent_sid_arr[sid]
-        if ps is None:
+        if not ps:
             continue
-        v = acc_actual[sid]
+        v = actual_sid_arr[sid]
         if v < 0:
             continue
-        if acc_actual[ps] < 0:
-            acc_actual[ps] = v
+        if actual_sid_arr[ps] < 0:
+            actual_sid_arr[ps] = v
         else:
-            total = acc_actual[ps] + v
-            acc_actual[ps] = total if total < _SIZE_MAX else _SIZE_MAX
-    total_actual_size = acc_actual[1] if next_id > 1 and acc_actual[1] >= 0 else 0
+            total = actual_sid_arr[ps] + v
+            actual_sid_arr[ps] = total if total < _SIZE_MAX else _SIZE_MAX
+    total_actual_size = actual_sid_arr[1] if next_id > 1 and actual_sid_arr[1] >= 0 else 0
     if _span_end:
         _span_end("mft_tree_agg_actual")
 
@@ -396,11 +402,12 @@ def _build_from_base(
         if cancel and cancel():
             raise MftTreeError("cancelled")
         row_reparse = rtag_sid_arr[sid]
+        row_ltarget = ltarget_sid_map.get(sid, "")
         if row_reparse and on_link is not None:
             on_link(
                 _rel_path_of(sid, parent_sid_arr, name_of),
                 int(row_reparse),
-                ltarget_sid_arr[sid] or "",
+                row_ltarget,
             )
         if is_dir_arr_sid[sid]:
             dir_count += 1
@@ -408,12 +415,12 @@ def _build_from_base(
                 sid,
                 parent_of(sid),
                 name_of(sid),
-                acc[sid],
+                file_size_arr[sid],
                 mtime_arr_sid[sid],
                 reparse_tag=row_reparse,
-                link_target=ltarget_sid_arr[sid],
+                link_target=row_ltarget,
                 actual_size=(
-                    acc_actual[sid] if acc_actual[sid] >= 0 else None
+                    actual_sid_arr[sid] if actual_sid_arr[sid] >= 0 else None
                 ),
             )
         else:
@@ -427,7 +434,7 @@ def _build_from_base(
                 file_size_arr[sid],
                 mtime_arr_sid[sid],
                 reparse_tag=row_reparse,
-                link_target=ltarget_sid_arr[sid],
+                link_target=row_ltarget,
                 actual_size=(
                     actual_sid_arr[sid] if actual_sid_arr[sid] >= 0 else None
                 ),
@@ -480,6 +487,464 @@ def _rel_path_of(num: int, parents: list[int | None], name_of: Callable[[int], s
     return "\\".join(parts)
 
 
+def _build_links_only_from_linked(
+    *,
+    n: int,
+    first: array,
+    nxt: array,
+    child_map: array,
+    real_arr: array,
+    is_dir_arr: bytearray,
+    data_size_arr: array,
+    reparse_tag_arr: array,
+    link_target_arr: dict[int, str],
+    actual_size_arr: array,
+    has_any_rtag: bool,
+    blobs: list[bytes],
+    cancel: Cancel | None,
+    on_link: OnLink | None,
+    timer: object | None,
+) -> tuple[list[EntryRow], int, int, int, int, int]:
+    """反查链接扫盘专用快路径：只展开目录骨架与重解析项，跳过普通文件建树与大小上卷。"""
+    _span_start = getattr(timer, "span_start", None)
+    _span_end = getattr(timer, "span_end", None)
+    if _span_start:
+        _span_start("mft_tree_bfs")
+
+    dir_parent = array("i", [-1]) * n
+    dir_name_k = array("i", [-1]) * n
+    visited_dir = bytearray(n)
+    visited_dir[MFT_ROOT] = 1
+
+    q = deque((MFT_ROOT,))
+    q_popleft = q.popleft
+    q_append = q.append
+    lt_get = link_target_arr.get
+    need_links = on_link is not None and has_any_rtag
+    pending_links: list[tuple[int, int, int, str]] = []
+    pending_append = pending_links.append
+
+    file_count = 0
+    dir_count = 1
+    total_size = 0
+    total_actual = 0
+    unrecorded_files = 0
+    dirs_popped = 0
+
+    while q:
+        if cancel is not None:
+            dirs_popped += 1
+            if (dirs_popped & 4095) == 0 and cancel():
+                raise MftTreeError("cancelled")
+        mft = q_popleft()
+        k = first[mft]
+        while k >= 0:
+            c = child_map[k]
+            if is_dir_arr[c]:
+                dir_count += 1
+                if not visited_dir[c]:
+                    visited_dir[c] = 1
+                    dir_parent[c] = mft
+                    dir_name_k[c] = k
+                    q_append(c)
+                if need_links:
+                    rt = reparse_tag_arr[c]
+                    if rt:
+                        pending_append((mft, k, rt, lt_get(c, "")))
+            else:
+                file_count += 1
+                fsz = data_size_arr[c]
+                if fsz == 0:
+                    fsz = real_arr[k]
+                if fsz > 0:
+                    total_size += fsz
+                av = actual_size_arr[c]
+                if av < 0:
+                    unrecorded_files += 1
+                else:
+                    total_actual += av
+                if need_links:
+                    rt = reparse_tag_arr[c]
+                    if rt:
+                        pending_append((mft, k, rt, lt_get(c, "")))
+            k = nxt[k]
+
+    if _span_end:
+        _span_end("mft_tree_bfs")
+
+    if pending_links and on_link is not None:
+        if _span_start:
+            _span_start("mft_tree_emit")
+        all_names: list[str] = []
+        extend_names = all_names.extend
+        for idx in range(len(blobs)):
+            extend_names(blobs[idx].decode("utf-8", "replace").split("\x00"))
+            blobs[idx] = b""
+        blobs.clear()
+        dir_rel_cache: dict[int, str] = {MFT_ROOT: ""}
+
+        def _dir_rel(d: int) -> str:
+            cached = dir_rel_cache.get(d)
+            if cached is not None:
+                return cached
+            chain: list[int] = []
+            cur = d
+            while cur not in dir_rel_cache:
+                chain.append(cur)
+                nxt_p = dir_parent[cur]
+                if nxt_p < 0 or nxt_p == cur:
+                    dir_rel_cache[cur] = ""
+                    break
+                cur = nxt_p
+            base_rel = dir_rel_cache.get(cur, "")
+            for node_d in reversed(chain):
+                nk = dir_name_k[node_d]
+                nm = all_names[nk] if 0 <= nk < len(all_names) else ""
+                base_rel = (base_rel + "\\" + nm) if (base_rel and nm) else (nm or base_rel)
+                dir_rel_cache[node_d] = base_rel
+            return base_rel
+
+        for p_mft, k_idx, rt, lt in pending_links:
+            if cancel is not None and cancel():
+                raise MftTreeError("cancelled")
+            nm = all_names[k_idx] if 0 <= k_idx < len(all_names) else ""
+            prel = _dir_rel(p_mft)
+            rel = (prel + "\\" + nm) if (prel and nm) else (nm or prel)
+            on_link(rel, int(rt), lt)
+        if _span_end:
+            _span_end("mft_tree_emit")
+
+    return [], file_count, dir_count, total_size, total_actual, unrecorded_files
+
+
+def _build_fast_from_linked(
+    *,
+    n: int,
+    m: int,
+    root_mtime: int,
+    work: dict,
+    has_any_rtag: bool,
+    blobs: list[bytes],
+    progress: Progress | None,
+    cancel: Cancel | None,
+    on_batch: OnBatch | None,
+    timer: object | None,
+    on_link: OnLink | None,
+    raw_tuples: bool = False,
+) -> tuple[list[EntryRow], int, int, int, int, int]:
+    """零闭包广度优先建树 + 单遍合并上卷 + C 级批量名字解码输出。"""
+    _span_start = getattr(timer, "span_start", None)
+    _span_end = getattr(timer, "span_end", None)
+
+    if _span_start:
+        _span_start("mft_tree_bfs")
+
+    first = work.pop("first")
+    nxt = work.pop("nxt")
+    child_map = work.pop("child_map")
+    real_arr = work.pop("real_arr")
+    is_dir_arr = work.pop("is_dir_arr")
+    data_size_arr = work.pop("data_size_arr")
+    mtime_arr = work.pop("mtime_arr")
+    reparse_tag_arr = work.pop("reparse_tag_arr")
+    link_target_arr = work.pop("link_target_arr")
+    actual_size_arr = work.pop("actual_size_arr")
+    work.clear()
+
+    cap = m + 2
+    parent_sid_arr = array("i", [0]) * cap
+    name_k_arr = array("i", [-1]) * cap
+    is_dir_sid = bytearray(cap)
+    is_dir_sid[1] = 1
+    mtime_sid = array("I", [0]) * cap
+    mtime_sid[1] = max(0, min(0xFFFFFFFF, int(root_mtime or 0)))
+    size_sid = array("q", [0]) * cap
+    actual_sid = array("q", [-1]) * cap
+    rtag_sid_arr = array("I", [0]) * cap if has_any_rtag else None
+    ltarget_sid_map: dict[int, str] = {}
+
+    # 单张按 MFT 号下标的数组替代 primary_sid(dict) + expanded(set)
+    dir_sid = array("i", [0]) * n
+    dir_sid[MFT_ROOT] = 1
+    # 记录全部子目录 sid（BFS 保证严格递增且父 < 子），倒序上卷跳过全部文件节点
+    dir_sids = array("i")
+    dir_sids_append = dir_sids.append
+
+    q = deque((MFT_ROOT,))
+    q_popleft = q.popleft
+    q_append = q.append
+    has_ltargets = bool(link_target_arr)
+    lt_get = link_target_arr.get
+    sid = 1
+    dirs_popped = 0
+    unrecorded_files = 0
+    size_max = _SIZE_MAX
+
+    while q:
+        if cancel is not None:
+            dirs_popped += 1
+            if (dirs_popped & 4095) == 0 and cancel():
+                raise MftTreeError("cancelled")
+        mft = q_popleft()
+        p_sid = dir_sid[mft]
+        dir_file_sz = 0
+        dir_file_act = -1
+        k = first[mft]
+        while k >= 0:
+            c = child_map[k]
+            sid += 1
+            parent_sid_arr[sid] = p_sid
+            name_k_arr[sid] = k
+            mt_v = mtime_arr[c]
+            if mt_v:
+                mtime_sid[sid] = mt_v
+            if rtag_sid_arr is not None:
+                rt = reparse_tag_arr[c]
+                if rt:
+                    rtag_sid_arr[sid] = rt
+            if has_ltargets:
+                lt = lt_get(c)
+                if lt:
+                    ltarget_sid_map[sid] = lt
+            if is_dir_arr[c]:
+                is_dir_sid[sid] = 1
+                dir_sids_append(sid)
+                if dir_sid[c] == 0:
+                    dir_sid[c] = sid
+                    q_append(c)
+            else:
+                fsz = data_size_arr[c]
+                if fsz == 0:
+                    fsz = real_arr[k]
+                if fsz:
+                    size_sid[sid] = fsz
+                    dir_file_sz += fsz
+                av = actual_size_arr[c]
+                if av >= 0:
+                    actual_sid[sid] = av
+                    dir_file_act = av if dir_file_act < 0 else (dir_file_act + av)
+                else:
+                    unrecorded_files += 1
+            k = nxt[k]
+        if dir_file_sz:
+            size_sid[p_sid] = dir_file_sz if dir_file_sz < size_max else size_max
+        if dir_file_act >= 0:
+            actual_sid[p_sid] = dir_file_act if dir_file_act < size_max else size_max
+
+    next_id = sid + 1
+    dir_count = len(dir_sids) + 1  # 根节点 id=1 + 全部子目录
+    file_count = (next_id - 1) - dir_count
+    # 立即释放全部按 MFT 号/边号索引的中间数组，压低解码与发批阶段的峰值内存
+    del (
+        dir_sid,
+        q,
+        first,
+        nxt,
+        child_map,
+        real_arr,
+        is_dir_arr,
+        data_size_arr,
+        mtime_arr,
+        reparse_tag_arr,
+        link_target_arr,
+        actual_size_arr,
+        lt_get,
+    )
+
+    if _span_end:
+        _span_end("mft_tree_bfs")
+
+    # 仅倒序上卷目录节点（直接文件已在 BFS 阶段汇总到直接父目录，跳过 80%+ 文件行）
+    if _span_start:
+        _span_start("mft_tree_agg")
+    for idx_d in range(len(dir_sids) - 1, -1, -1):
+        s = dir_sids[idx_d]
+        ps = parent_sid_arr[s]
+        sz = size_sid[s]
+        if sz:
+            tot = size_sid[ps] + sz
+            size_sid[ps] = tot if tot < size_max else size_max
+        av = actual_sid[s]
+        if av >= 0:
+            pav = actual_sid[ps]
+            if pav < 0:
+                actual_sid[ps] = av
+            else:
+                tot_a = pav + av
+                actual_sid[ps] = tot_a if tot_a < size_max else size_max
+    del dir_sids
+    total_size = size_sid[1] if next_id > 1 else 0
+    total_actual_size = actual_sid[1] if next_id > 1 and actual_sid[1] >= 0 else 0
+    if _span_end:
+        _span_end("mft_tree_agg")
+
+    if _span_start:
+        _span_start("mft_tree_emit")
+
+    # 逐片解码并边解边释放分片字节：避免全盘混入单个非 BMP 字符把 70MB 整块膨胀为 280MB UCS-4
+    all_names: list[str] = []
+    extend_names = all_names.extend
+    for idx_b in range(len(blobs)):
+        extend_names(blobs[idx_b].decode("utf-8", "replace").split("\x00"))
+        blobs[idx_b] = b""
+    blobs.clear()
+
+    keep_all = on_batch is None
+    rows: list = []
+    batch_n = _ON_BATCH_SIZE
+
+    root_rt = rtag_sid_arr[1] if rtag_sid_arr is not None else 0
+    root_lt = ltarget_sid_map.get(1, "") if ltarget_sid_map else ""
+    root_act = actual_sid[1] if actual_sid[1] >= 0 else None
+    if root_rt and on_link is not None:
+        on_link("", int(root_rt), root_lt)
+    use_raw = raw_tuples and not keep_all
+    root_row = (
+        (1, None, "", size_sid[1], 1, mtime_sid[1], root_rt, root_lt, root_act)
+        if use_raw
+        else EntryRow(1, None, "", size_sid[1], 1, mtime_sid[1], root_rt, root_lt, root_act)
+    )
+    if keep_all:
+        rows.append(root_row)
+
+    has_lt_sid = bool(ltarget_sid_map)
+    need_link_cb = on_link is not None and rtag_sid_arr is not None
+
+    if use_raw and not need_link_cb:
+        # 全 C 级 zip + map 批量构元组，消灭百万次 Python 字节码逐行循环
+        zeros = itertools.repeat(0)
+        empties = itertools.repeat("")
+        get_nm = all_names.__getitem__
+        first_hi = batch_n + 1  # 含 root_row 后第一批恰好满 batch_n 条，命中 writer 零拷贝直通
+        lt_buckets: dict[int, dict[int, str]] = {}
+        if has_lt_sid:
+            for s_key, lt_val in ltarget_sid_map.items():
+                if s_key >= 2:
+                    b_idx = 0 if s_key < first_hi else (1 + (s_key - first_hi) // batch_n)
+                    bucket = lt_buckets.get(b_idx)
+                    if bucket is None:
+                        lt_buckets[b_idx] = {s_key: lt_val}
+                    else:
+                        bucket[s_key] = lt_val
+        pending_root: list | None = [root_row]
+        cur_s = 2
+        b_idx = 0
+        while cur_s < next_id:
+            if cancel is not None and cancel():
+                raise MftTreeError("cancelled")
+            hi = first_hi if b_idx == 0 else (cur_s + batch_n)
+            if hi > next_id:
+                hi = next_id
+            act_slice = actual_sid[cur_s:hi]
+            act_it = (
+                act_slice
+                if act_slice.count(-1) == 0
+                else [None if av < 0 else av for av in act_slice]
+            )
+            rt_it = zeros if rtag_sid_arr is None else rtag_sid_arr[cur_s:hi]
+            lt_b = lt_buckets.get(b_idx)
+            lt_it = (
+                empties
+                if lt_b is None
+                else [lt_b.get(s, "") for s in range(cur_s, hi)]
+            )
+            zipped = zip(
+                range(cur_s, hi),
+                parent_sid_arr[cur_s:hi],
+                map(get_nm, name_k_arr[cur_s:hi]),
+                size_sid[cur_s:hi],
+                is_dir_sid[cur_s:hi],
+                mtime_sid[cur_s:hi],
+                rt_it,
+                lt_it,
+                act_it,
+            )
+            if pending_root is not None:
+                batch = pending_root
+                batch.extend(zipped)
+                pending_root = None
+            else:
+                batch = list(zipped)
+            on_batch(batch)
+            cur_s = hi
+            b_idx += 1
+        if pending_root is not None:
+            on_batch(pending_root)
+    else:
+        lt_sid_get = ltarget_sid_map.get
+        if need_link_cb:
+            def _name_of_sid(s_idx: int) -> str:
+                nk = name_k_arr[s_idx]
+                return all_names[nk] if nk >= 0 else ""
+
+        batch = [root_row] if not keep_all else []
+        cur_s = 2
+        while cur_s < next_id:
+            if cancel is not None and cancel():
+                raise MftTreeError("cancelled")
+            hi = cur_s + batch_n
+            if hi > next_id:
+                hi = next_id
+            target_list = rows if keep_all else batch
+            target_append = target_list.append
+            for s in range(cur_s, hi):
+                rt = rtag_sid_arr[s] if rtag_sid_arr is not None else 0
+                lt = lt_sid_get(s, "") if (rt and has_lt_sid) else ""
+                if rt and need_link_cb:
+                    on_link(_rel_path_of(s, parent_sid_arr, _name_of_sid), int(rt), lt)
+                av = actual_sid[s]
+                nm = all_names[name_k_arr[s]]
+                if use_raw:
+                    target_append(
+                        (
+                            s,
+                            parent_sid_arr[s],
+                            nm,
+                            size_sid[s],
+                            is_dir_sid[s],
+                            mtime_sid[s],
+                            rt,
+                            lt,
+                            None if av < 0 else av,
+                        )
+                    )
+                else:
+                    target_append(
+                        EntryRow(
+                            s,
+                            parent_sid_arr[s],
+                            nm,
+                            size_sid[s],
+                            is_dir_sid[s],
+                            mtime_sid[s],
+                            rt,
+                            lt,
+                            None if av < 0 else av,
+                        )
+                    )
+            if not keep_all and len(batch) >= batch_n:
+                on_batch(batch)
+                batch = []
+            cur_s = hi
+        if not keep_all and batch:
+            on_batch(batch)
+
+    if progress is not None:
+        progress(file_count, "")
+
+    if _span_end:
+        _span_end("mft_tree_emit")
+
+    return (
+        rows,
+        file_count,
+        dir_count,
+        total_size,
+        total_actual_size,
+        unrecorded_files,
+    )
+
+
 def build_entry_rows_from_compact(
     table: CompactMftTable,
     *,
@@ -489,69 +954,92 @@ def build_entry_rows_from_compact(
     on_batch: OnBatch | None = None,
     timer: object | None = None,
     on_link: OnLink | None = None,
+    consume_table: bool = False,
+    raw_tuples: bool = False,
+    links_only: bool = False,
 ) -> tuple[list[EntryRow], int, int, int, int, int]:
     """从紧凑表建树（热路径：无 ParsedRecord）。
 
     merge 优化：
-    - 记录号致密 ``0..n``，``live/is_dir/data_size/mtime`` 用平铺数组；
-    - ``meta[i*META_SIZE]`` 先读 flags，free/None 直接跳过，省一半 unpack；
-    - name 行按记录序（worker 输出），一遍直建 children，无 ``names_by``。
+    - 优先直通消费进程内多线程预填充的 ``table.columns`` 与 ``table.fold_chunks``，
+      彻底跳过 30B meta 解包与中间数组复制；
+    - 兼容旧的 ``meta`` + ``fold`` / ``names`` 格式，供测试与单进程整表路径使用。
     """
+    global _size_warned
     _span_start = getattr(timer, "span_start", None)
     _span_end = getattr(timer, "span_end", None)
 
     n = table.n_records
-    meta = table.meta
-    if n <= 0 or len(meta) < n * META_SIZE:
+    cols = table.columns
+    if n <= 0:
+        raise MftTreeError("empty compact MFT table")
+    if cols is None and len(table.meta) < n * META_SIZE:
         raise MftTreeError("empty compact MFT table")
 
     if _span_start:
         _span_start("mft_tree_merge")
 
-    # 平铺：下标 = mft 号；live[i]=该号是有效 base（非 free/extension）
-    live = bytearray(n)  # 0/1
-    is_dir_arr = bytearray(n)  # 0/1
-    # 百万级记录下用定长数组：Python 列表里每个整数是一个独立对象，
-    # 一条占四十字节；这些列都放得下 64 位整数，八字节就够。
-    data_size_arr = array("q", [0]) * n
-    mtime_arr = array("q", [0]) * n
-    reparse_tag_arr = array("I", [0]) * n
-    link_target_arr = [""] * n
-    # 实际占用：-1 = 未记录。紧凑数组，每条 8 字节。
-    actual_size_arr = array("q", [-1]) * n
-    # 每笔占用是从哪读来的，见 parse.ACTUAL_SRC_*。一条记录一个字节。
-    # 合并扩展记录时靠它决定听谁的：压缩文件的空壳主数据流比真实数据大，
-    # 按数据流大小猜会选中空壳，拿到的就是原体积而不是占用。
-    actual_src_arr = bytearray(n)
-    # extension：ext → base；多数卷 extension 很少，dict 足够
-    base_of: dict[int, int] = {}
-    # extension 暂存 (ext, flags, mt, dsz, actual, src)，第二遍并到 base；
-    # 重解析标签不在元信息里，走旁路，所以这份不带它。
-    # ext 记录的链接目标经 table.link_targets 用 base_of 转回 base
-    ext_attrs: list[tuple[int, int, int, int, int, int]] = []
+    if cols is not None:
+        live = cols.live
+        is_dir_arr = cols.is_dir
+        data_size_arr = cols.data_size
+        mtime_arr = cols.mtime
+        actual_size_arr = cols.actual_size
+        actual_src_arr = cols.actual_src
+        base_of = cols.base_of
+        ext_attrs = cols.ext_attrs
+        if cols.size_overflow and not _size_warned:
+            _size_warned = True
+            applog.warn(
+                "MFT：记录报出的文件大小超过卷容量上限，已按未采集处理"
+            )
+        if consume_table:
+            table.columns = None
+    else:
+        meta = table.meta
+        live = bytearray(n)
+        is_dir_arr = bytearray(n)
+        data_size_arr = array("q", [0]) * n
+        mtime_arr = array("I", [0]) * n
+        actual_size_arr = array("q", [-1]) * n
+        actual_src_arr = bytearray(n)
+        base_of = {}
+        ext_attrs = []
+        unpack_from = META.unpack_from
+        size_limit = _SIZE_LIMIT
 
-    for i in range(n):
-        # flags 在 meta 每条记录的第 0 字节（每条宽度见 pack._META_SIZE）
-        flags = meta[i * META_SIZE]
-        if flags & F_NONE:
-            continue
-        if not (flags & F_IN_USE):
-            continue
-        # 完整 unpack 只对 in-use 记录（重解析标签走旁路，不在这里）
-        _f, src, base, mt, dsz, act = META.unpack_from(meta, i * META_SIZE)
-        if base != 0 and base != i:
-            base_of[i] = base
-            ext_attrs.append((i, flags, mt, dsz, act, src))
-            continue
-        live[i] = 1
-        is_dir_arr[i] = 1 if (flags & F_IS_DIR) else 0
-        # 损坏的记录可能报出超过 2^63 的大小，直接写 8 字节数组会 OverflowError
-        data_size_arr[i] = _clamp_size(dsz)
-        mtime_arr[i] = int(mt or 0)
-        if act >= 0:
-            actual_size_arr[i] = act
-            actual_src_arr[i] = src
-        _ = flags & F_REPARSE  # 紧凑路径只看标签值，不看这位（已并入 reparse_tag）
+        for i in range(n):
+            off = i * META_SIZE
+            flags = meta[off]
+            if flags & F_NONE:
+                continue
+            if not (flags & F_IN_USE):
+                continue
+            _f, src, base, mt, dsz, act = unpack_from(meta, off)
+            if base != 0 and base != i:
+                base_of[i] = base
+                ext_attrs.append((i, flags, mt, dsz, act, src))
+                continue
+            live[i] = 1
+            if flags & F_IS_DIR:
+                is_dir_arr[i] = 1
+            if dsz > 0:
+                if dsz <= size_limit:
+                    data_size_arr[i] = dsz
+                else:
+                    data_size_arr[i] = _clamp_size(dsz)
+            if mt:
+                mtime_arr[i] = mt if mt <= 0xFFFFFFFF else 0xFFFFFFFF
+            if act >= 0:
+                actual_size_arr[i] = act
+                actual_src_arr[i] = src
+
+        del meta
+        if consume_table:
+            table.meta = b""
+
+    reparse_tag_arr = array("I", [0]) * n
+    link_target_arr: dict[int, str] = {}
 
     for ext_num, flags, mt, dsz, act, src in ext_attrs:
         base_num = base_of[ext_num]
@@ -559,40 +1047,38 @@ def build_entry_rows_from_compact(
             continue
         if flags & F_IS_DIR:
             is_dir_arr[base_num] = 1
-        # 大小跟数据流大的那条走。占用不看大小，看这笔数是从哪读来的：
-        # 压缩文件的空壳主流比真实数据大，按大小选会选中空壳，
-        # 而旁路流那个来源更可信。同可信度时才按“谁有值听谁”。
         if dsz > data_size_arr[base_num]:
             data_size_arr[base_num] = _clamp_size(dsz)
         if act >= 0:
             cur = actual_size_arr[base_num]
             cur_src = actual_src_arr[base_num]
             if cur < 0:
-                actual_size_arr[base_num] = act
+                actual_size_arr[base_num] = _clamp_size(act)
                 actual_src_arr[base_num] = src
             elif src == ACTUAL_SRC_SPARSE and cur_src == ACTUAL_SRC_SPARSE:
-                # 稀疏文件的分配散在各段，每段自己算一部分，相加才对
-                total = cur + act
+                total = cur + _clamp_size(act)
                 actual_size_arr[base_num] = total if total < _SIZE_MAX else _SIZE_MAX
             elif _src_rank(src) > _src_rank(cur_src):
-                actual_size_arr[base_num] = act
+                actual_size_arr[base_num] = _clamp_size(act)
                 actual_src_arr[base_num] = src
         if mt and not mtime_arr[base_num]:
-            mtime_arr[base_num] = int(mt)
+            mt_v = int(mt)
+            mtime_arr[base_num] = (
+                mt_v if 0 <= mt_v <= 0xFFFFFFFF else (0 if mt_v < 0 else 0xFFFFFFFF)
+            )
 
-    # 重解析标签只存在于少数记录，从旁路列表回填到按记录号的数组。
-    # 分两遍：先接受记录自己带的标签，再让扩展记录的标签补空位。
-    # 同一条记录挂多条扩展时取记录号最小的那条，与旧路径按记录号升序合并一致，
-    # 否则清单到达顺序一变，同一个盘两次扫出的标签就会不同。
-    # 标签通常有八万条左右，用按记录号下标的定长数组记来源最省；
-    # 完全没有标签时不必占用这片内存。
-    tag_from = array("i", [-1]) * n if table.reparse_tags else None
+    ext_attrs.clear()
+    del actual_src_arr
+
+    has_any_rtag = bool(table.reparse_tags)
+    tag_from = array("i", [-1]) * n if has_any_rtag else None
     if tag_from is not None:
+        base_get = base_of.get
         for own_pass in (True, False):
             for rel, tag in table.reparse_tags:
                 if not 0 <= rel < n:
                     continue
-                mapped = base_of.get(rel, rel)
+                mapped = base_get(rel, rel) if base_of else rel
                 if (mapped == rel) != own_pass or not 0 <= mapped < n:
                     continue
                 if own_pass:
@@ -600,36 +1086,209 @@ def build_entry_rows_from_compact(
                     reparse_tag_arr[mapped] = int(tag)
                 else:
                     prev = tag_from[mapped]
-                    # prev 就是自己时说明自身带的标签已经赢了，不能被扩展盖掉；
-                    # prev 是别的扩展时，取记录号更小的那条
                     if prev < 0 or (prev != mapped and rel < prev):
                         tag_from[mapped] = rel
                         reparse_tag_arr[mapped] = int(tag)
+    del tag_from
+    if consume_table:
+        table.reparse_tags.clear()
 
     if MFT_ROOT >= n or not live[MFT_ROOT]:
         raise MftTreeError("MFT root record #5 missing")
 
-    # 链接目标比标签稀少得多（整盘一千条上下），用字典只给真有值的那几条记账，
-    # 比按记录号开一张全长数组省得多。
-    link_from: dict[int, int] = {}
-    for own_pass in (True, False):
-        for rel, target in table.link_targets:
-            if not 0 <= rel < n:
-                continue
-            mapped = base_of.get(rel, rel)
-            if (mapped == rel) != own_pass or not 0 <= mapped < n:
-                continue
-            if own_pass:
-                link_from[mapped] = rel
-                link_target_arr[mapped] = target
-            else:
-                prev = link_from.get(mapped, -1)
-                if prev < 0 or (prev != mapped and rel < prev):
+    if table.link_targets:
+        link_from: dict[int, int] = {}
+        base_get = base_of.get
+        for own_pass in (True, False):
+            for rel, target in table.link_targets:
+                if not 0 <= rel < n:
+                    continue
+                mapped = base_get(rel, rel) if base_of else rel
+                if (mapped == rel) != own_pass or not 0 <= mapped < n:
+                    continue
+                if own_pass:
                     link_from[mapped] = rel
                     link_target_arr[mapped] = target
+                else:
+                    prev = link_from.get(mapped, -1)
+                    if prev < 0 or (prev != mapped and rel < prev):
+                        link_from[mapped] = rel
+                        link_target_arr[mapped] = target
+        link_from.clear()
+    if consume_table:
+        table.link_targets.clear()
 
-    # 名字行两种来源：分块路径在解析阶段就逐段折成了定长数组，这里只按
-    # 父记录号串链表；整表路径（单进程回退与测试）照旧按记录号分组建字典。
+    # 新分块直通路径：已折叠名字分片直接串链表，走零闭包 BFS 快路径
+    fold_chunks = table.fold_chunks
+    if fold_chunks is not None:
+        m = sum(len(ch) for ch in fold_chunks)
+        first = array("i", [-1]) * (n + 1)
+        nxt = array("i", [-1]) * m
+        child_map = array("i", [-1]) * m
+        real_arr = array("q")
+        blobs: list[bytes] = []
+
+        k_base = 0
+        ext_targets: set[int] = (
+            {
+                b
+                for b in base_of.values()
+                if 0 <= b < n and live[b] and b != MFT_ROOT
+            }
+            if base_of
+            else set()
+        )
+        has_base_map = bool(base_of)
+        base_get = base_of.get
+        ext_groups: dict[int, list[tuple[int, int, int, int, int]]] = {}
+        for ch in fold_chunks:
+            clen = len(ch)
+            if clen == 0:
+                continue
+            blob_idx = len(blobs)
+            blobs.append(ch.utf8_blob)
+            real_arr.extend(ch.real)
+            ch_child = ch.child
+            ch_parent = ch.parent
+            ch_ns = ch.ns
+            if has_base_map:
+                for j in range(clen):
+                    c = ch_child[j]
+                    if 0 <= c < n:
+                        if live[c]:
+                            target = c
+                        else:
+                            target = base_get(c, -1)
+                            if target < 0 or target >= n or not live[target]:
+                                continue
+                        if target == MFT_ROOT:
+                            continue
+                        p = ch_parent[j]
+                        if 0 <= p <= n:
+                            kk = k_base + j
+                            if target in ext_targets:
+                                ns_v = ch_ns[j] if ch_ns is not None and j < len(ch_ns) else 1
+                                grp = ext_groups.get(target)
+                                if grp is None:
+                                    ext_groups[target] = [(kk, p, ns_v, blob_idx, j)]
+                                else:
+                                    grp.append((kk, p, ns_v, blob_idx, j))
+                            else:
+                                child_map[kk] = target
+                                nxt[kk] = first[p]
+                                first[p] = kk
+            else:
+                for j in range(clen):
+                    c = ch_child[j]
+                    if 0 <= c < n and live[c] and c != MFT_ROOT:
+                        p = ch_parent[j]
+                        if 0 <= p <= n:
+                            kk = k_base + j
+                            child_map[kk] = c
+                            nxt[kk] = first[p]
+                            first[p] = kk
+            k_base += clen
+
+        # 对存在扩展记录的文件补做跨主记录与扩展记录的短名过滤及 (父目录, 名字) 去重，
+        # 避免短名留在主记录、长名落在扩展记录时被双算。
+        if ext_groups:
+            split_cache: dict[int, list[bytes]] = {}
+            for target, items in ext_groups.items():
+                has_win = False
+                for _kk, _p, ns_v, _bi, _j in items:
+                    if ns_v == 0 or ns_v == 1 or ns_v == 3:
+                        has_win = True
+                        break
+                seen_ext: set[tuple[int, bytes]] = set()
+                for kk, p, ns_v, bi, j in items:
+                    if has_win and ns_v == 2:
+                        continue
+                    parts = split_cache.get(bi)
+                    if parts is None:
+                        parts = blobs[bi].split(b"\x00")
+                        split_cache[bi] = parts
+                    raw_nm = parts[j] if j < len(parts) else b""
+                    key = (p, raw_nm)
+                    if key in seen_ext:
+                        continue
+                    seen_ext.add(key)
+                    child_map[kk] = target
+                    nxt[kk] = first[p]
+                    first[p] = kk
+            split_cache.clear()
+            ext_groups.clear()
+        ext_targets.clear()
+
+        if consume_table:
+            table.fold_chunks = None
+        del fold_chunks
+
+        if _span_end:
+            _span_end("mft_tree_merge")
+
+        if links_only:
+            return _build_links_only_from_linked(
+                n=n,
+                first=first,
+                nxt=nxt,
+                child_map=child_map,
+                real_arr=real_arr,
+                is_dir_arr=is_dir_arr,
+                data_size_arr=data_size_arr,
+                reparse_tag_arr=reparse_tag_arr,
+                link_target_arr=link_target_arr,
+                actual_size_arr=actual_size_arr,
+                has_any_rtag=has_any_rtag,
+                blobs=blobs,
+                cancel=cancel,
+                on_link=on_link,
+                timer=timer,
+            )
+
+        root_mt = mtime_arr[MFT_ROOT]
+        work = {
+            "first": first,
+            "nxt": nxt,
+            "child_map": child_map,
+            "real_arr": real_arr,
+            "is_dir_arr": is_dir_arr,
+            "data_size_arr": data_size_arr,
+            "mtime_arr": mtime_arr,
+            "reparse_tag_arr": reparse_tag_arr,
+            "link_target_arr": link_target_arr,
+            "actual_size_arr": actual_size_arr,
+        }
+        del (
+            first,
+            nxt,
+            child_map,
+            real_arr,
+            live,
+            is_dir_arr,
+            data_size_arr,
+            mtime_arr,
+            reparse_tag_arr,
+            link_target_arr,
+            actual_size_arr,
+            cols,
+            base_of,
+        )
+        return _build_fast_from_linked(
+            n=n,
+            m=m,
+            root_mtime=root_mt,
+            work=work,
+            has_any_rtag=has_any_rtag,
+            blobs=blobs,
+            progress=progress,
+            cancel=cancel,
+            on_batch=on_batch,
+            timer=timer,
+            on_link=on_link,
+            raw_tuples=raw_tuples,
+        )
+
+    # 兼容旧路径：FoldNames 或 CompactNames（供单进程小表及旧测试使用）
     child_of: Callable[[int], list[tuple[int, int | str, int]]] | None = None
     children: dict[int, list[tuple[int, str, int]]] | None = None
     fold = table.fold
@@ -653,9 +1312,6 @@ def build_entry_rows_from_compact(
             first[p] = k
 
         def child_of(p: int) -> list[tuple[int, int, int]]:
-            # 链表是头插入，取出来要反转一次才和原来的插入顺序一致。
-            # 第二项传名字在文本池里的编号，解码交给 emit 时按需做，
-            # 这样建树期间不用为每一条记录常驻一个字符串。
             out: list[tuple[int, int, int]] = []
             k = first[p] if 0 <= p <= n else -1
             while k >= 0:
@@ -665,7 +1321,6 @@ def build_entry_rows_from_compact(
             return out
 
     else:
-        # 名字行按记录序连续；同记录局部 has_win/seen，一遍直建 children
         children = defaultdict(list)
         names = table.names
         nn = len(names)
@@ -675,7 +1330,6 @@ def build_entry_rows_from_compact(
             j = i + 1
             while j < nn and names.idx[j] == idx0:
                 j += 1
-            # [i, j) 同一记录的全部 name 行
             if 0 <= idx0 < n:
                 target = base_of.get(idx0, idx0)
                 if target != MFT_ROOT and 0 <= target < n and live[target]:

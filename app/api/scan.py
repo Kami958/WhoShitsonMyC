@@ -7,13 +7,17 @@ import os
 import threading
 import time
 
-from core import applog, i18n, store
-from core.compress import CompressError, compress_db
+from core import applog, i18n, schedule_history, schedules, store
+from core.compress import CompressCancelled
+from core.models import parse_schedule_run_id
 from app.bootstrap import _data_dir_unavailable_message, _snapshot_dir_error_message
-from core.mft.scan import is_mft_eligible
-from core.packenv import check_pack_env
 from core.scanner import ScanCancelled, scan_to_snapshot
-from core.snapshots_store import SnapshotInfo
+from core.snapshots_store import (
+    SnapshotInfo,
+    discard_snapshot_staging,
+    publish_snapshot_staging,
+    reserve_snapshot_staging,
+)
 from core.timing_probe import start_scan_timer
 
 
@@ -78,8 +82,31 @@ def _scan_snapshot_payload(path: str, meta, *, compressed: bool) -> dict:
         actual_size_total=meta.actual_size_total,
         actual_size_recorded=bool(meta.actual_size_recorded),
         actual_size_unrecorded=int(meta.actual_size_unrecorded or 0),
+        trigger_kind=(getattr(meta, "trigger_kind", "") or "").strip(),
+        schedule_run_id=parse_schedule_run_id(getattr(meta, "schedule_run_id", None)),
     )
     return info.to_dict()
+
+
+def _unwrap_backend_result(res: dict | None, fallback: dict) -> dict:
+    """将后端调度器返回的信封解包为前端直连字典；失败时完整透传 error 与 code。"""
+    if not isinstance(res, dict):
+        return dict(fallback)
+    if res.get("ok"):
+        data = res.get("data")
+        return dict(data) if isinstance(data, dict) else dict(fallback)
+    err = res.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("code") or "Request failed")
+        out: dict = {"ok": False, "error": msg}
+        if err.get("code"):
+            out["code"] = str(err.get("code"))
+        if isinstance(err.get("details"), dict) and err["details"]:
+            out["details"] = dict(err["details"])
+        return out
+    if err:
+        return {"ok": False, "error": str(err)}
+    return dict(fallback)
 
 
 class ScanMixin:
@@ -111,34 +138,6 @@ class ScanMixin:
         if not os.path.isdir(root):
             return {"error": i18n.t(
                 f"目录不存在：{root}", f"Folder does not exist: {root}")}
-        # 只有这次真的会启用多进程解析时才需要检查展开目录：扫普通目录、
-        # 非管理员、非 NTFS、或设置里关掉快速扫描时都只走多线程，展开目录
-        # 坏了也不影响。判不出来按「不需要」处理，不因此拦住扫描。
-        needs_pack = False
-        if not no_parallel:
-            try:
-                needs_pack = is_mft_eligible(root)
-            except Exception as exc:  # noqa: BLE001 - 判定失败不拦扫描
-                applog.warn(
-                    f"mft eligibility check failed | reason={type(exc).__name__}"
-                )
-        if needs_pack:
-            # 打包运行时展开目录若读不出来，新起的解析进程会读不到标准库
-            # 而各弹一个错误框，且父进程收不到任何结果。这里先行探测，
-            # 读不到就不启动扫描，把情况交给前端让用户选重启还是降级。
-            pack_ok, pack_detail = check_pack_env()
-            if not pack_ok:
-                applog.warn(
-                    f"pack env unreadable before scan | detail={pack_detail}"
-                )
-                return {
-                    "error": i18n.t(
-                        "程序解包环境缺失，无法启动并行扫描。",
-                        "The program's unpacked environment is missing; "
-                        "parallel scanning cannot start.",
-                    ),
-                    "pack_env_error": pack_detail,
-                }
         status = store.storage_status()
         if status.get("snapshot_dir_unavailable"):
             return {
@@ -170,12 +169,74 @@ class ScanMixin:
 
     def cancel_scan(self) -> dict:
         """请求取消正在进行的扫描。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            backend.scheduler.cancel_task()
         self._cancel.set()
         return {"ok": True}
 
+    def list_schedules(self) -> dict:
+        """列出自动扫描规则及当前运行中的计划任务（桌面直连/内嵌后端通用）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("schedules.list", {}, source="gui")
+            return _unwrap_backend_result(res, {"ok": bool(res.get("ok")), "rules": [], "running_runs": []})
+        return {
+            "ok": True,
+            "rules": schedules.attach_next_trigger(schedules.list_rules()),
+            "running_runs": [],
+        }
+
+    def list_schedule_history(self, limit: int = 100) -> dict:
+        """查询计划任务触发历史（按时间倒序）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("schedules.history", {"limit": limit}, source="gui")
+            return _unwrap_backend_result(res, {"ok": bool(res.get("ok")), "items": [], "running_runs": []})
+        data = schedule_history.list_history(limit=limit, active_run_ids=set())
+        return {"ok": True, **data, "running_runs": []}
+
+    def clear_schedule_history(self) -> dict:
+        """清空计划任务触发历史（递增 run_id 绝不回退）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("schedules.history_clear", {}, source="gui")
+            return _unwrap_backend_result(res, {"ok": bool(res.get("ok"))})
+        try:
+            res = schedule_history.clear_history()
+            return {"ok": True, **res, "running_runs": []}
+        except OSError as exc:
+            return {
+                "error": i18n.t(
+                    f"清空触发历史失败：{exc}",
+                    f"Failed to clear schedule history: {exc}",
+                )
+            }
+
+    def cancel_schedule_run(self, run_id: int | None = None, task_id: str | None = None) -> dict:
+        """中止正在运行的计划任务扫描（可指定 run_id 或 task_id，传空则中止当前计划任务）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch(
+                "schedules.cancel_run",
+                {"run_id": run_id, "task_id": task_id},
+                source="gui",
+            )
+            return _unwrap_backend_result(res, {"ok": bool(res.get("ok"))})
+        was_alive = bool(self._scan_thread and self._scan_thread.is_alive())
+        self._cancel.set()
+        return {
+            "ok": True,
+            "cancelled": was_alive,
+            "matched": was_alive,
+            "run_ids": [],
+            "running_runs": [],
+        }
+
     def _run_scan(self, root: str, follow_symlinks: bool, no_parallel: bool) -> None:
         """后台线程体：执行扫描、回报进度、发终态事件。"""
-        db_path = ""
+        staging_path = ""
+        final_db_path = ""
         final_path = ""
         workers = store.get_scan_workers()
         do_compress = store.get_compress_snapshots()
@@ -186,20 +247,11 @@ class ScanMixin:
             root=root, workers=workers, compress_enabled=do_compress
         )
 
-        def discard_partial() -> None:
-            """扫描未完成时丢弃半成品；清理失败不能盖住真正的扫描错误。"""
-            if not db_path:
-                return
-            try:
-                store.delete_snapshot(db_path, permanent=True)
-            except Exception as exc:  # noqa: BLE001
-                applog.exception("discard partial snapshot failed", exc)
-
-        # 生成快照路径也必须在 try 内：数据目录不可创建时先发 scan-error，
+        # 独占占位暂存文件也必须在 try 内：数据目录不可创建时先发 scan-error，
         # 让前端关闭扫描遮罩；不能让扫描线程静默死亡。
         try:
-            db_path = store.new_snapshot_path(root)
-            final_path = db_path
+            staging_path, final_db_path = reserve_snapshot_staging(root)
+            final_path = final_db_path
         except Exception as exc:  # noqa: BLE001
             applog.exception("create snapshot path failed", exc)
             timer.finish(status="error")
@@ -241,7 +293,7 @@ class ScanMixin:
             try:
                 meta = scan_to_snapshot(
                     root,
-                    db_path,
+                    staging_path,
                     follow_symlinks=follow_symlinks,
                     progress=on_progress,
                     cancel=self._cancel.is_set,
@@ -254,56 +306,55 @@ class ScanMixin:
             finally:
                 timer.span_end("scan_to_snapshot")
             try:
-                timer.set_meta(db_bytes=os.path.getsize(db_path))
+                timer.set_meta(db_bytes=os.path.getsize(staging_path))
             except OSError:
                 pass
-            # 扫完可选压缩：失败时保留 .db，不把整次扫描判失败。
-            if do_compress:
-                self._emit("scan-progress", {
-                    "files": meta.file_count,
-                    "current": i18n.t("正在压缩快照", "Compressing snapshot"),
-                })
+            # 扫完后原子发布（可选压缩，失败时降级原子保留未压缩 .db），与命令行共用同一发布流程。
+            t_comp0 = time.perf_counter()
+            final_path, is_compressed, compress_warn = publish_snapshot_staging(
+                staging_path,
+                final_db_path,
+                meta,
+                compress=do_compress,
+                timer=timer,
+                cancel=self._cancel.is_set,
+                on_compress_start=lambda: self._emit(
+                    "scan-progress",
+                    {
+                        "files": meta.file_count,
+                        "current": i18n.t("正在压缩快照", "Compressing snapshot"),
+                    },
+                ),
+            )
+            compress_s = max(0.0, time.perf_counter() - t_comp0) if is_compressed else 0.0
+            if compress_warn:
+                timer.finish(status="compress_failed")
+                elapsed_s = max(0.0, time.perf_counter() - t_wall0)
+                self._emit(
+                    "scan-done",
+                    {
+                        "snapshot": _scan_snapshot_payload(
+                            final_path, meta, compressed=False
+                        ),
+                        "elapsed_s": round(elapsed_s, 2),
+                        "warning": compress_warn,
+                    },
+                )
+                # 压缩失败也是扫描结束，回收不能因为这个提前返回跳过一次
+                _collect_garbage_later()
+                return
+            if is_compressed:
                 try:
-                    timer.span_start("compress")
-                    try:
-                        final_path = compress_db(db_path, meta)
-                    finally:
-                        timer.span_end("compress")
-                    try:
-                        if final_path.lower().endswith(".dbz"):
-                            timer.set_meta(dbz_bytes=os.path.getsize(final_path))
-                    except OSError:
-                        pass
-                except CompressError as exc:
-                    applog.exception(
-                        f"Snapshot compress failed (file_count={meta.file_count})",
-                        exc,
-                    )
-                    timer.finish(status="compress_failed")
-                    elapsed_s = max(0.0, time.perf_counter() - t_wall0)
-                    self._emit(
-                        "scan-done",
-                        {
-                            "snapshot": _scan_snapshot_payload(
-                                db_path, meta, compressed=False
-                            ),
-                            "elapsed_s": round(elapsed_s, 2),
-                            "warning": i18n.t(
-                                f"快照已保存，但压缩失败，已保留未压缩文件：{exc}",
-                                f"Snapshot saved, but compression failed; kept uncompressed file: {exc}",
-                            ),
-                        },
-                    )
-                    # 压缩失败也是扫描结束，回收不能因为这个提前返回跳过一次
-                    _collect_garbage_later()
-                    return
-        except ScanCancelled:
-            discard_partial()  # 丢弃不完整快照
+                    timer.set_meta(dbz_bytes=os.path.getsize(final_path))
+                except OSError:
+                    pass
+        except (ScanCancelled, CompressCancelled):
+            discard_snapshot_staging(staging_path)  # 丢弃不完整暂存快照
             timer.finish(status="cancelled")
             applog.info("Scan cancelled")
             self._emit("scan-cancelled", {})
         except Exception as exc:  # noqa: BLE001 - 兜底，任何异常都不该让线程静默死掉
-            discard_partial()
+            discard_snapshot_staging(staging_path)
             # 不写扫描 root / 当前路径，避免隐私与日志膨胀
             applog.exception("Scan failed", exc)
             timer.finish(status="error")
@@ -312,17 +363,23 @@ class ScanMixin:
             timer.finish(status="ok")
             elapsed_s = max(0.0, time.perf_counter() - t_wall0)
             applog.info(
-                f"Scan done file_count={meta.file_count} "
+                f"Scan done mode={meta.scan_mode or 'auto'} "
+                f"file_count={meta.file_count} "
                 f"total_size={meta.total_size} "
                 f"skipped={len(meta.skipped)} "
-                f"compressed={str(final_path).lower().endswith('.dbz')} "
+                f"compressed={is_compressed} "
+                f"read_s={float(meta.mft_read_s or 0.0):.2f} "
+                f"parse_s={float(meta.mft_parse_s or 0.0):.2f} "
+                f"db_write_s={float(meta.db_write_s or 0.0):.2f} "
+                f"walk_s={float(meta.walk_s or 0.0):.2f} "
+                f"compress_s={compress_s:.2f} "
                 f"elapsed_s={elapsed_s:.2f}"
             )
             self._emit(
                 "scan-done",
                 {
                     "snapshot": _scan_snapshot_payload(
-                        final_path, meta, compressed=final_path.lower().endswith(".dbz")
+                        final_path, meta, compressed=is_compressed
                     ),
                     "elapsed_s": round(elapsed_s, 2),
                 },

@@ -6,57 +6,24 @@
 
 from __future__ import annotations
 
-import math
-import os
 import threading
 import time
 
 from core import applog, i18n, memprobe, store
 
 from . import dirprobe
-from core.mft.pipeline import read_and_parse_mft
 from core.mft.procs import _MAX_PROCS
-from core.mft.scan import _drive_letter_and_root, is_mft_eligible
-from core.mft.volume import (
-    close_handle,
-    fill_mft_buffer,
-    open_volume,
-    parse_boot,
-    read_at,
-    resolve_mft_layout,
+from core.mft.scan import _drive_letter_and_root, can_read_mft_volume
+from core.perf_probe import (
+    MFT_PROBE_BYTES as _PROBE_BYTES,
+    MFT_PROGRESS_GAP as _PROGRESS_GAP,
+    MFT_TEST_WORKERS as _TEST_WORKERS,
+    PERF_TIMEOUT_S as _TIMEOUT_S,
+    compute_mft_proc_suggestion,
+    guess_drive_root as _guess_drive_root,
+    measure_mft_parse as _core_measure_mft_parse,
+    measure_mft_read_speed as _core_measure_mft_read_speed,
 )
-
-# 读速取样长度：读这块大小时长按字节数外推全表读盘时间。
-# 取小一点省内存也省时间，盘上顺序读速在这段长度内已经稳定。
-_PROBE_BYTES = 64 * 1024 * 1024
-
-# 测试固定用两个进程：两个进程时解析明显慢于读盘，量到的才是解析速度；
-# 若解析比读盘还快，量到的是「等读盘」，算不出解析速度。
-_TEST_WORKERS = 2
-
-# 每个解析进程按这个量折算内存占用，只用于界面上「大约省多少」的估算。
-
-# 进度与实时资源占用每秒回传一次，界面上的用时按秒跳动，
-# 与进度条一起走，看起来才是一条顺的线。
-_PROGRESS_GAP = 1.0
-
-# 单次测试的时长上限。超过这个时间机器明显偏慢或盘正忙，
-# 继续测下去没有意义，先停下并把已经量到的部分交回界面。
-_TIMEOUT_S = 150.0
-
-
-def _guess_drive_root() -> str:
-    """没指定盘符时，优先测最近一份快照所在的盘，没有就用系统盘。"""
-    try:
-        from core.snapshots_store import list_snapshots
-
-        for snap in list_snapshots():
-            root = str(getattr(snap, "root", "") or "")
-            if root and _drive_letter_and_root(root):
-                return root
-    except Exception:  # noqa: BLE001 - 取不到就回退系统盘
-        pass
-    return os.environ.get("SystemDrive", "C:") + "\\"
 
 
 class MftProcsMixin:
@@ -90,7 +57,7 @@ class MftProcsMixin:
             }
         target = str(root or "").strip() or _guess_drive_root()
         try:
-            eligible = bool(is_mft_eligible(target))
+            eligible = bool(can_read_mft_volume(target))
         except Exception:  # noqa: BLE001 - 判定失败按不满足处理
             eligible = False
         if not eligible:
@@ -209,7 +176,7 @@ class MftProcsMixin:
 
             # 第一段：读全表并解析，占整体进度的前一半
             try:
-                eligible = bool(is_mft_eligible(drive_root))
+                eligible = bool(can_read_mft_volume(drive_root))
             except Exception:  # noqa: BLE001 - 判定失败按不满足处理
                 eligible = False
             if eligible:
@@ -221,16 +188,14 @@ class MftProcsMixin:
                 if cancel.is_set():
                     self._finish_merged(result, skipped)
                     return
-                parse_s, workers, records, per_proc_mb = self._measure_parse(
-                    drive, cancel, 12, 55
-                )
+                parsed = self._measure_parse(drive, cancel, 12, 55)
+                parse_s, workers, records, per_proc_mb = parsed[:4]
+                base_mem_mb = float(parsed[4]) if len(parsed) >= 5 else 0.0
                 if cancel.is_set():
                     self._finish_merged(result, skipped)
                     return
-                single_s = parse_s * max(1, workers)
-                ratio = single_s / total_read_s if total_read_s > 0 else 0.0
-                suggest = (
-                    1 if ratio <= 0 else max(1, min(_MAX_PROCS, int(math.ceil(ratio))))
+                single_s, ratio, suggest = compute_mft_proc_suggestion(
+                    total_read_s, parse_s, workers, per_thread_mb=per_proc_mb
                 )
                 result["procs"] = {
                     "mode": "procs",
@@ -244,7 +209,9 @@ class MftProcsMixin:
                     "records": int(records),
                     "workers": int(workers),
                     "max_procs": int(_MAX_PROCS),
+                    "base_mem_mb": base_mem_mb,
                     "per_proc_mb": per_proc_mb,
+                    "peak_mem_mb": round(base_mem_mb + workers * per_proc_mb, 1),
                 }
                 # 第一段测完就落盘，第二段即使超时这一段也不白测
                 store.save_perf_test(drive, {"procs": result["procs"]})
@@ -266,11 +233,12 @@ class MftProcsMixin:
                 self._emit_progress("threads", done, total, pct)
 
             data = dirprobe.measure_dir_threads(drive_root, cancel, on_progress=_tick)
-            if data.get("points"):
+            user_cancelled = bool(cancel.is_set() and not self._mft_test_timed_out)
+            if data.get("points") and not user_cancelled:
                 result["threads"] = {
                     "mode": "threads",
-                    # 用户取消时这一组也只是部分档位，不能当成完整曲线存下
-                    "timed_out": bool(self._mft_test_timed_out or cancel.is_set()),
+                    # 超时时这一组只是部分档位，不能当成完整曲线存下
+                    "timed_out": bool(self._mft_test_timed_out),
                     "points": data.get("points") or [],
                     "mem": data.get("mem") or [],
                     "sample": data.get("sample"),
@@ -279,7 +247,7 @@ class MftProcsMixin:
                 }
                 store.save_perf_test(drive, {"threads": result["threads"]})
 
-            # 只要取消过就按中断收尾：用户取消发 cancelled，超时发带部分数据的 done。
+            # 只要取消过就按中断收尾：用户取消发 cancelled 且绝不落盘，超时发带部分数据的 done。
             # 不能因为第二段已经跑出几个点就当成正常完成，那会把取消当成功。
             if cancel.is_set():
                 self._finish_merged(result, skipped)
@@ -355,25 +323,26 @@ class MftProcsMixin:
             if cancel.is_set():
                 self._finish_interrupted()
                 return
-            parse_s, workers, records, per_proc_mb = self._measure_parse(drive, cancel)
+            parsed = self._measure_parse(drive, cancel)
+            parse_s, workers, records, per_proc_mb = parsed[:4]
+            base_mem_mb = float(parsed[4]) if len(parsed) >= 5 else 0.0
             if cancel.is_set():
                 self._finish_interrupted()
                 return
             # 读盘与解析是重叠的，实测墙钟约等于「解析总量除以进程数」，
-            # 乘回实际进程数即单进程解析总量。乘数不能用常量，进程池建不起来
-            # 退化成单进程时这里必须跟着变成 1，否则建议值会凭空翻倍。
-            single_s = parse_s * max(1, workers)
-            ratio = single_s / total_read_s if total_read_s > 0 else 0.0
-            if ratio <= 0:
-                suggest = 1
-            else:
-                suggest = max(1, min(_MAX_PROCS, int(math.ceil(ratio))))
+            # 乘回实际进程数即单进程解析总量。公式与命令行共用。
+            single_s, ratio, suggest = compute_mft_proc_suggestion(
+                total_read_s, parse_s, workers, per_thread_mb=per_proc_mb
+            )
+            peak_mem_mb = round(base_mem_mb + workers * per_proc_mb, 1)
             result = {
                 "mode": "procs",
                 "timed_out": False,
                 "read_s": round(total_read_s, 2),
                 "single_parse_s": round(single_s, 2),
+                "base_mem_mb": base_mem_mb,
                 "per_proc_mb": per_proc_mb,
+                "peak_mem_mb": peak_mem_mb,
                 "workers": int(workers),
             }
             # 实测结果直接写进配置，下次打开设置页不用重测
@@ -392,8 +361,9 @@ class MftProcsMixin:
                     "records": int(records),
                     "workers": int(workers),
                     "max_procs": int(_MAX_PROCS),
-                    # 实测到的每个解析进程占用，0 表示没采到，界面据此不显示内存
+                    "base_mem_mb": base_mem_mb,
                     "per_proc_mb": per_proc_mb,
+                    "peak_mem_mb": peak_mem_mb,
                     "pct": 100,
                     "parse_ratio": 1.0,
                 },
@@ -430,7 +400,8 @@ class MftProcsMixin:
                 self._emit_progress("threads", done, total, min(96, pct))
 
             data = dirprobe.measure_dir_threads(root, cancel, on_progress=_tick)
-            if cancel.is_set() and not data.get("points"):
+            user_cancelled = bool(cancel.is_set() and not self._mft_test_timed_out)
+            if user_cancelled or (cancel.is_set() and not data.get("points")):
                 self._finish_interrupted()
                 return
             located = _drive_letter_and_root(root)
@@ -439,8 +410,8 @@ class MftProcsMixin:
                     located[0],
                     {
                         "mode": "threads",
-                        # 取消也说明这一轮没跑完，不能当成完整曲线存下
-                        "timed_out": bool(self._mft_test_timed_out or cancel.is_set()),
+                        # 超时说明这一轮没跑完，不能当成完整曲线存下
+                        "timed_out": bool(self._mft_test_timed_out),
                         "points": data.get("points") or [],
                         "mem": data.get("mem") or [],
                         "sample": data.get("sample"),
@@ -452,7 +423,7 @@ class MftProcsMixin:
                 "mft-proc-test-done",
                 {
                     "mode": "threads",
-                    "timed_out": bool(self._mft_test_timed_out or cancel.is_set()),
+                    "timed_out": bool(self._mft_test_timed_out),
                     "points": data.get("points") or [],
                     "mem": data.get("mem") or [],
                     "sample": data.get("sample"),
@@ -496,6 +467,7 @@ class MftProcsMixin:
                 "records": 0,
                 "workers": _TEST_WORKERS,
                 "max_procs": int(_MAX_PROCS),
+                "base_mem_mb": 0,
                 "per_proc_mb": 0,
                 "timeout_s": int(_TIMEOUT_S),
                 "pct": int(partial.get("pct", 0) or 0),
@@ -512,101 +484,34 @@ class MftProcsMixin:
     def _measure_read_speed(
         self, drive: str, cancel, lo: int = 0, hi: int = 100
     ) -> tuple[float, float]:
-        """读一小段主文件表量读速，按字节数外推全表读盘时间。"""
-        handle = open_volume(drive)
-        try:
-            boot = parse_boot(read_at(handle, 0, 512))
-            runs, usable, _rec = resolve_mft_layout(handle, boot)
-            if usable <= 0:
-                raise RuntimeError(
-                    i18n.t("这份卷的 MFT 读不到。", "The volume's MFT is unreadable.")
-                )
-            probe = max(1, min(usable, _PROBE_BYTES))
-            buf = bytearray(probe)
-            self._emit_progress("read", 0, probe, self._span(2, lo, hi))
-            t0 = time.perf_counter()
-            fill_mft_buffer(
-                handle,
-                boot,
-                buf,
-                runs=runs,
-                usable=probe,
-                drive_letter=drive,
-                apply_usa_now=False,
-                cancel=cancel.is_set,
-            )
-            elapsed = max(1e-6, time.perf_counter() - t0)
-            self._emit_progress("read", probe, probe, self._span(8, lo, hi))
-            return elapsed, usable / (probe / elapsed)
-        finally:
-            close_handle(handle)
+        """复用核心层测量主文件表读速，仅把进度回调转成界面百分比。"""
+
+        def _on_prog(phase: str, done: int, total: int) -> None:
+            pct = self._span(8 if done >= total and total > 0 else 2, lo, hi)
+            self._emit_progress(phase, done, total, pct)
+
+        return _core_measure_mft_read_speed(drive, cancel, on_progress=_on_prog)
 
     def _measure_parse(
         self, drive: str, cancel, lo: int = 0, hi: int = 100
-    ) -> tuple[float, int, int, float]:
-        """用两个进程把全表读一遍并解析，返回墙钟时长与每个进程的实测占用。
+    ) -> tuple[float, int, int, float, float]:
+        """复用核心层测量主文件表解析耗时与内存占用，仅把进度回调转成界面事件。"""
 
-        内存取进程树私有内存的峰值减去测试前的基线，再除以实际进程数。
-        采不到时返回 0，界面据此不显示内存，不拿常量凑数。
-        """
-        handle = open_volume(drive)
-        try:
-            boot = parse_boot(read_at(handle, 0, 512))
-            last = [0.0]
-            # 只量解析子进程自己的内存：主进程在解析阶段要收结果、建父子关系表，
-            # 把这部分平摊到每个解析进程上，再乘回进程数会成倍虚高。
-            try:
-                base_mb = memprobe.children_private_bytes() / (1024 * 1024)
-            except Exception:  # noqa: BLE001 - 采不到就不显示内存
-                base_mb = None
-            peak_mb = [base_mb or 0.0]
-
-            def _tick(phase: str, done: int, total: int) -> None:
-                now = time.perf_counter()
-                if now - last[0] < _PROGRESS_GAP and done < total:
-                    return
-                last[0] = now
-                # 借进度节拍顺带采一次解析进程内存，取峰值
-                try:
-                    cur_mb = memprobe.children_private_bytes() / (1024 * 1024)
-                    if cur_mb > peak_mb[0]:
-                        peak_mb[0] = cur_mb
-                except Exception:  # noqa: BLE001
-                    pass
-                pct = 10 + int(88 * done / total) if total > 0 else 10
-                pct = self._span(min(98, pct), lo, hi)
-                self._mft_test_partial["pct"] = pct
-                self._mft_test_partial["parse_ratio"] = (
-                    round(done / total, 3) if total > 0 else 0.0
-                )
-                self._emit_progress(phase, done, total, pct)
-
-            t0 = time.perf_counter()
-            result = read_and_parse_mft(
-                handle,
-                boot,
-                drive_letter=drive,
-                workers=_TEST_WORKERS,
-                on_bytes=lambda done, total: _tick("read", done, total),
-                on_parse=lambda done, total: _tick("parse", done, total),
-                cancel=cancel.is_set,
+        def _on_prog(phase: str, done: int, total: int) -> None:
+            if phase == "parse" and done == 1 and total == 1:
+                self._emit_progress("parse", 1, 1, hi)
+                return
+            pct = 10 + int(88 * done / total) if total > 0 else 10
+            pct = self._span(min(98, pct), lo, hi)
+            self._mft_test_partial["pct"] = pct
+            self._mft_test_partial["parse_ratio"] = (
+                round(done / total, 3) if total > 0 else 0.0
             )
-            elapsed = max(1e-6, time.perf_counter() - t0)
-            self._emit_progress("parse", 1, 1, hi)
-            workers = int(getattr(result, "workers", _TEST_WORKERS) or _TEST_WORKERS)
-            per_proc = 0.0
-            if base_mb is not None and workers > 0:
-                grown = peak_mb[0] - base_mb
-                if grown > 0:
-                    per_proc = round(grown / workers, 1)
-            return (
-                elapsed,
-                workers,
-                int(getattr(result, "n_records", 0) or 0),
-                per_proc,
-            )
-        finally:
-            close_handle(handle)
+            self._emit_progress(phase, done, total, pct)
+
+        return _core_measure_mft_parse(
+            drive, cancel, on_progress=_on_prog, workers=_TEST_WORKERS
+        )
 
     def _emit_progress(self, phase: str, done: int, total: int, pct: int) -> None:
         started = getattr(self, "_mft_test_start", None)

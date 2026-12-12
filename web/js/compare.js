@@ -133,6 +133,125 @@ function _treePathKey(path) {
   return String(path || "").replace(/\\/g, "/").replace(/\/+/g, "/");
 }
 
+function _sessionDelKey(path) {
+  return String(path || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/")
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+}
+
+function _sameCompareRoot(rootA, rootB) {
+  const norm = (s) =>
+    String(s || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  const a = norm(rootA);
+  const b = norm(rootB);
+  return !!a && a === b;
+}
+
+function clearSessionDeleted() {
+  state.sessionDeleted = {};
+  state._sessionDeletedCompareKey = "";
+}
+
+/** 查询某相对路径（或其祖先目录）是否在当前会话中已被删除。 */
+function getSessionDeletedInfo(relPath) {
+  const bag = state.sessionDeleted;
+  if (!bag || typeof bag !== "object") return null;
+  const k = _sessionDelKey(relPath);
+  if (!k) return null;
+  if (Object.prototype.hasOwnProperty.call(bag, k)) return bag[k];
+  let idx = k.indexOf("/");
+  while (idx > 0) {
+    const anc = k.slice(0, idx);
+    if (Object.prototype.hasOwnProperty.call(bag, anc)) return bag[anc];
+    idx = k.indexOf("/", idx + 1);
+  }
+  return null;
+}
+
+function _sessionDeletedTagHtml(info) {
+  if (!info) return "";
+  const title = info.permanent
+    ? t("tagSessionDeletedPermTitle")
+    : t("tagSessionDeletedRecycleTitle");
+  return `<span class="node-tag session-deleted" title="${escapeHtml(title)}">${escapeHtml(t("tagSessionDeleted"))}</span>`;
+}
+
+/** 原地同步对比树与搜索结果 DOM 上的「本次已删」临时标记（不丢失展开态与滚动位置）。 */
+function syncSessionDeletedToDom() {
+  const titleFor = (info) =>
+    info && info.permanent
+      ? t("tagSessionDeletedPermTitle")
+      : t("tagSessionDeletedRecycleTitle");
+  const labelText = t("tagSessionDeleted");
+
+  document.querySelectorAll("#tree .node").forEach((row) => {
+    const p = row.dataset.path || "";
+    const info = getSessionDeletedInfo(p);
+    row.classList.toggle("is-session-deleted", !!info);
+    let badge = row.querySelector(".node-tag.session-deleted");
+    if (info) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "node-tag session-deleted";
+        const fill = row.querySelector(".node-fill");
+        if (fill && fill.parentNode === row) row.insertBefore(badge, fill);
+        else row.appendChild(badge);
+      }
+      badge.textContent = labelText;
+      badge.title = titleFor(info);
+    } else if (badge) {
+      badge.remove();
+    }
+  });
+
+  document.querySelectorAll("#searchList .search-item").forEach((el) => {
+    const p = el.dataset.path || "";
+    const info = getSessionDeletedInfo(p);
+    el.classList.toggle("is-session-deleted", !!info);
+    let badge = el.querySelector(".node-tag.session-deleted");
+    if (info) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "node-tag session-deleted";
+        const pathEl = el.querySelector(".si-path");
+        if (pathEl && pathEl.parentNode === el) el.insertBefore(badge, pathEl);
+        else el.appendChild(badge);
+      }
+      badge.textContent = labelText;
+      badge.title = titleFor(info);
+    } else if (badge) {
+      badge.remove();
+    }
+  });
+}
+
+function markSessionDeletedBatch(root, relPaths, permanent) {
+  if (!state.compared || !state.compareRoot) return;
+  if (!_sameCompareRoot(root, state.compareRoot)) return;
+  if (!state.sessionDeleted || typeof state.sessionDeleted !== "object") {
+    state.sessionDeleted = {};
+  }
+  let changed = false;
+  for (const rel of relPaths || []) {
+    const k = _sessionDelKey(rel);
+    if (!k) continue;
+    state.sessionDeleted[k] = { permanent: !!permanent };
+    changed = true;
+  }
+  if (changed) syncSessionDeletedToDom();
+}
+
+function markSessionDeleted(root, rel, permanent) {
+  if (!rel) return;
+  markSessionDeletedBatch(root, [rel], permanent);
+}
+
 function _nodeSelectPayload(node) {
   const oldSize = Number(node.old_size) || 0;
   const newSize = Number(node.new_size) || 0;
@@ -387,12 +506,17 @@ async function doCompare() {
   if (state.comparing) return;
   if (typeof clearTreeSelection === "function") clearTreeSelection();
   // 基准=当前：走占用展开，不走差分对比
-  if (state.oldPath && state.newPath && state.oldPath === state.newPath) {
+  const sameSide =
+    typeof sameWinPath === "function"
+      ? sameWinPath(state.oldPath, state.newPath)
+      : state.oldPath === state.newPath;
+  if (state.oldPath && state.newPath && sameSide) {
     await browseSnapshot(state.oldPath);
     return;
   }
   state.comparing = true;
   state.treeMode = "compare";
+  state.searchIncludeUnchanged = false;
   if (state.searchSort === "size-desc") state.searchSort = "delta-desc";
   clearChildrenCache();
   // 新一轮对比：立刻收起搜索栏；并强制作废上一对的索引就绪状态
@@ -451,7 +575,12 @@ async function doCompare() {
     state.treeMode = "compare";
     state.compareRoot = res.summary.new.root;
     state._lastSummary = res.summary;
-    state._lastCompareKey = `${state.oldPath}\n${state.newPath}`;
+    const nextCompareKey = `${state.oldPath}\n${state.newPath}`;
+    if (state._sessionDeletedCompareKey !== nextCompareKey) {
+      state.sessionDeleted = {};
+      state._sessionDeletedCompareKey = nextCompareKey;
+    }
+    state._lastCompareKey = nextCompareKey;
     state._lastComparePaths = [state.oldPath, state.newPath]
       .filter(Boolean)
       .slice()
@@ -476,6 +605,7 @@ async function doCompare() {
     }
     btn.textContent = t("compare");
     updatePickers();
+    if (typeof _flushQueuedBackendSync === "function") _flushQueuedBackendSync();
   }
 }
 
@@ -486,6 +616,7 @@ async function browseSnapshot(path) {
   if (typeof clearTreeSelection === "function") clearTreeSelection();
   state.comparing = true;
   state.treeMode = "browse";
+  state.searchIncludeUnchanged = false;
   if (!state.browseSort || state.browseSort === "delta-desc" || state.browseSort === "pct-desc") {
     state.browseSort = "size-desc";
   }
@@ -542,7 +673,12 @@ async function browseSnapshot(path) {
     state.treeMode = "browse";
     state.compareRoot = (res.summary && res.summary.new && res.summary.new.root) || "";
     state._lastSummary = res.summary;
-    state._lastCompareKey = `${path}\n${path}`;
+    const nextBrowseKey = `${path}\n${path}`;
+    if (state._sessionDeletedCompareKey !== nextBrowseKey) {
+      state.sessionDeleted = {};
+      state._sessionDeletedCompareKey = nextBrowseKey;
+    }
+    state._lastCompareKey = nextBrowseKey;
     state._lastComparePaths = path || "";
     if (typeof collapseTreeSearch === "function") collapseTreeSearch({ clear: true });
     syncSummaryToolButtons();
@@ -557,6 +693,7 @@ async function browseSnapshot(path) {
       emptyTitle.textContent = prevEmptyTitle || t("emptyTitle");
     }
     updatePickers();
+    if (typeof _flushQueuedBackendSync === "function") _flushQueuedBackendSync();
   }
 }
 
@@ -676,7 +813,7 @@ function _fillIconMenu(menu, options, current, onPick) {
   }
 }
 
-/** 筛选菜单：变化方向 + 修改时间组 + 变化量组（后两组各占一行）。 */
+/** 筛选菜单：变化方向 + 修改时间组 + 变化量组（空间充裕、不截断）。 */
 function _fillFilterMenu(menu) {
   menu.innerHTML = "";
   for (const opt of FILTER_OPTIONS) {
@@ -685,8 +822,15 @@ function _fillFilterMenu(menu) {
     item.className = "icon-menu-item" + (opt.value === state.filter ? " is-selected" : "");
     item.setAttribute("role", "menuitemradio");
     item.setAttribute("aria-checked", opt.value === state.filter ? "true" : "false");
-    item.textContent =
-      t(opt.key) + (opt.slowHint ? `（${t(opt.slowHint)}）` : "");
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = t(opt.key);
+    item.appendChild(labelSpan);
+    if (opt.slowHint) {
+      const hintSpan = document.createElement("span");
+      hintSpan.className = "filter-item-hint";
+      hintSpan.textContent = t(opt.slowHint);
+      item.appendChild(hintSpan);
+    }
     item.onclick = (e) => {
       e.stopPropagation();
       if (state.filter !== opt.value) {
@@ -702,7 +846,7 @@ function _fillFilterMenu(menu) {
   divider.className = "filter-menu-divider";
   menu.appendChild(divider);
 
-  // ---- 修改时间：今日 / 7天 / 30天 / 自定义天数（一行） ----
+  // ---- 修改时间：今日 / 7天 / 30天 / 自定义天数 ----
   const timeRow = document.createElement("div");
   timeRow.className = "filter-group-row";
   const timeLabel = document.createElement("span");
@@ -727,14 +871,16 @@ function _fillFilterMenu(menu) {
     };
     timeRow.appendChild(chip);
   }
+  const customWrap = document.createElement("span");
+  customWrap.className = "filter-custom-wrap";
   const customInput = document.createElement("input");
   customInput.type = "number";
   customInput.min = "1";
-  customInput.className = "filter-num";
+  customInput.className =
+    "filter-num filter-num-days" + (state.filterTime === "custom" ? " is-active" : "");
   customInput.placeholder = t("filterTimeCustom");
   customInput.value = state.filterTime === "custom" ? String(state.filterTimeDays || "") : "";
-  customInput.onchange = (e) => {
-    e.stopPropagation();
+  const commitCustomDays = () => {
     const d = Math.floor(Number(customInput.value));
     if (d > 0) {
       state.filterTime = "custom";
@@ -745,11 +891,23 @@ function _fillFilterMenu(menu) {
     applyFilterToTree();
     _fillFilterMenu(menu);
   };
-  timeRow.appendChild(customInput);
+  customInput.onchange = (e) => {
+    e.stopPropagation();
+    commitCustomDays();
+  };
+  customInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      commitCustomDays();
+    }
+  });
+  customWrap.appendChild(customInput);
   const daySuffix = document.createElement("span");
   daySuffix.className = "filter-group-suffix";
   daySuffix.textContent = t("filterTimeDays");
-  timeRow.appendChild(daySuffix);
+  customWrap.appendChild(daySuffix);
+  timeRow.appendChild(customWrap);
   menu.appendChild(timeRow);
 
   // ---- 变化量：大于/小于 + 数字 + 单位（一行） ----
@@ -1144,7 +1302,8 @@ function closeSkippedOverlay() {
 }
 
 let _preheatReadyTimer = 0;
-let _searchInputSaved = "";
+let _pendingPreheatSearchQuery = "";
+let _typedDuringPreheat = false;
 let _preheatWaiters = [];
 
 function _resolvePreheatWaiters(status) {
@@ -1152,6 +1311,21 @@ function _resolvePreheatWaiters(status) {
   for (const fn of list) {
     try { fn(status); } catch (_) { /* ignore */ }
   }
+}
+
+function _maybeAutoRunPreheatSearch() {
+  if (!state.compared || !state.oldPath || !state.newPath) return;
+  if (state.searchMemoryIndex && state.searchPreheat === "started") return;
+  const wrap = $("#treeSearchWrap");
+  if (!wrap || !wrap.classList.contains("is-open")) return;
+  const input = $("#treeSearchInput");
+  const raw = input ? String(input.value || "") : "";
+  const q = raw.trim() || String(_pendingPreheatSearchQuery || "").trim();
+  const shouldRun = !!_pendingPreheatSearchQuery || (!!_typedDuringPreheat && !!q);
+  _pendingPreheatSearchQuery = "";
+  _typedDuringPreheat = false;
+  if (!shouldRun || !q) return;
+  runTreeSearch(q);
 }
 
 /** 处理后端搜索内存索引预热事件。 */
@@ -1179,12 +1353,13 @@ function onSearchPreheatEvent(payload) {
   renderSearchPreheatStatus();
   if (st === "ready" || st === "failed") {
     _resolvePreheatWaiters(st);
+    _maybeAutoRunPreheatSearch();
   }
 }
 
 /**
- * 状态写在搜索输入框 placeholder 上：
- * 准备中加宽高亮；就绪短暂提示后恢复。
+ * 预热期间不阻断用户输入（解除 readonly），仅在 placeholder 与状态提示中告知预热中；
+ * 预热完毕后自动用已输入关键词触发搜索。
  */
 function renderSearchPreheatStatus() {
   const wrap = $("#treeSearchWrap");
@@ -1199,27 +1374,16 @@ function renderSearchPreheatStatus() {
   const busy = open && st === "started" && !!state.compared && !!state.searchMemoryIndex;
 
   if (wrap) wrap.classList.toggle("is-preheating", busy);
-  input.readOnly = busy;
+  input.readOnly = false;
   input.classList.toggle("is-preheating", busy);
 
   if (busy) {
-    // 首次进入准备中时暂存用户已输入内容，准备完再写回
-    if (_searchInputSaved === "" && input.value && input.value !== t("searchPreheatStarted")) {
-      _searchInputSaved = input.value;
-    }
-    input.value = "";
-    input.placeholder = t("searchPreheatStarted");
-    // 不设 title，避免鼠标悬停再弹一层怪提示
+    input.placeholder = t("searchPreheatTypingHint");
     input.removeAttribute("title");
     return;
   }
 
-  // 恢复 placeholder / 输入；就绪不再提示，直接回到正常搜索框
   const normalPh = t("treeSearchPlaceholder");
-  if (_searchInputSaved) {
-    input.value = _searchInputSaved;
-    _searchInputSaved = "";
-  }
   if (st === "failed" && open && state.compared) {
     input.placeholder = t("searchPreheatFailed");
     input.removeAttribute("title");
@@ -1229,6 +1393,7 @@ function renderSearchPreheatStatus() {
     }, 2600);
   } else {
     if (!input.value || input.placeholder === t("searchPreheatStarted")
+        || input.placeholder === t("searchPreheatTypingHint")
         || input.placeholder === t("searchPreheatReady")
         || input.placeholder === t("searchPreheatFailed")) {
       input.placeholder = normalPh;
@@ -1243,7 +1408,8 @@ function resetSearchPreheatUi() {
     clearTimeout(_preheatReadyTimer);
     _preheatReadyTimer = 0;
   }
-  _searchInputSaved = "";
+  _pendingPreheatSearchQuery = "";
+  _typedDuringPreheat = false;
   state.searchPreheat = "idle";
   state.searchPreheatKey = "";
   _resolvePreheatWaiters("idle");
@@ -1288,7 +1454,9 @@ async function ensureSearchPreheatForOpen() {
   // 已在进行中且仍是当前快照对：等事件（带轮询兜底）
   if (state.searchPreheat === "started" && state.searchPreheatKey === key) {
     renderSearchPreheatStatus();
-    return await _waitPreheatTerminal();
+    const st = await _waitPreheatTerminal(key);
+    if (!state.compared || _currentSearchPreheatKey() !== key) return "idle";
+    return st;
   }
 
   state.searchPreheat = "started";
@@ -1298,7 +1466,7 @@ async function ensureSearchPreheatForOpen() {
   try {
     const res = await state.api.start_search_preheat(state.oldPath, state.newPath);
     // 请求返回期间用户可能又换了对
-    if (_currentSearchPreheatKey() !== key) {
+    if (!state.compared || _currentSearchPreheatKey() !== key) {
       return "idle";
     }
     if (res && res.error) {
@@ -1325,9 +1493,11 @@ async function ensureSearchPreheatForOpen() {
     state.searchPreheat = "started";
     state.searchPreheatKey = key;
     renderSearchPreheatStatus();
-    return await _waitPreheatTerminal();
+    const termSt = await _waitPreheatTerminal(key);
+    if (!state.compared || _currentSearchPreheatKey() !== key) return "idle";
+    return termSt;
   } catch (_) {
-    if (_currentSearchPreheatKey() !== key) return "idle";
+    if (!state.compared || _currentSearchPreheatKey() !== key) return "idle";
     state.searchPreheat = "failed";
     state.searchPreheatKey = key;
     renderSearchPreheatStatus();
@@ -1335,8 +1505,9 @@ async function ensureSearchPreheatForOpen() {
   }
 }
 
-/** 等待预热结束：事件优先，定时查后端状态兜底。 */
-function _waitPreheatTerminal() {
+/** 等待预热结束：事件优先，定时查后端状态兜底（锁定会话键防切会话串态）。 */
+function _waitPreheatTerminal(expectedKey) {
+  const key = expectedKey || _currentSearchPreheatKey();
   return new Promise((resolve) => {
     let settled = false;
     const finish = (st) => {
@@ -1348,7 +1519,7 @@ function _waitPreheatTerminal() {
     _preheatWaiters.push(finish);
     const pollTimer = setInterval(async () => {
       if (settled) return;
-      if (!state.compared) {
+      if (!state.compared || _currentSearchPreheatKey() !== key) {
         finish("idle");
         return;
       }
@@ -1358,11 +1529,18 @@ function _waitPreheatTerminal() {
         finish(state.searchPreheat);
         return;
       }
+      const oldP = state.oldPath;
+      const newP = state.newPath;
       try {
-        const res = await state.api.search_preheat_status(state.oldPath, state.newPath);
+        const res = await state.api.search_preheat_status(oldP, newP);
+        if (settled || !state.compared || _currentSearchPreheatKey() !== key) {
+          if (!settled) finish("idle");
+          return;
+        }
         const st = res && res.status;
         if (st === "ready" || st === "failed" || st === "skipped") {
           state.searchPreheat = st;
+          state.searchPreheatKey = key;
           renderSearchPreheatStatus();
           _resolvePreheatWaiters(st);
         }
@@ -1549,7 +1727,8 @@ function buildNode(node, depth, ref) {
     : "unchanged";
 
   const row = document.createElement("div");
-  row.className = `node ${kindClass}${node.is_dir ? " dir" : ""}`;
+  const delInfo = getSessionDeletedInfo(node.path);
+  row.className = `node ${kindClass}${node.is_dir ? " dir" : ""}${delInfo ? " is-session-deleted" : ""}`;
   row.dataset.path = node.path || "";
   row.style.paddingLeft = `${14 + depth * 20}px`;
   // 间隔线左端对齐子级引导线位置，不超出
@@ -1586,12 +1765,13 @@ function buildNode(node, depth, ref) {
   const whitelistTag = node.whitelisted
     ? `<span class="node-tag whitelist" title="${escapeHtml(t("tagWhitelistTitle"))}">${t("tagWhitelist")}</span>`
     : "";
+  const sessionDelTag = _sessionDeletedTagHtml(delInfo);
 
   row.innerHTML = `
     <span class="twisty">${canExpand ? "▸" : ""}</span>
     <span class="node-icon">${node.is_dir ? "📁" : "📄"}</span>
     <span class="node-name">${escapeHtml(node.name || node.path)}</span>
-    ${tag}${linkTag}${whitelistTag}
+    ${tag}${linkTag}${whitelistTag}${sessionDelTag}
     <span class="node-fill"></span>
     <span class="node-bar"><i style="width:${barPct}%"></i></span>
     <span class="node-delta"><span class="delta-val">${deltaText}</span>${canExpand ? '<span class="delta-arrow"></span>' : ''}</span>`;
@@ -1601,8 +1781,15 @@ function buildNode(node, depth, ref) {
   // 层级引导线（UI 设置可开）：竖线位置对齐子行 twisty 缩进
   children.style.setProperty("--gleft", `${14 + (depth + 1) * 20 - 10}px`);
 
-  // 多选模式 / Ctrl / Shift：勾选；否则目录单击展开
+  // 多选模式 / Ctrl / Shift：勾选（点击展开箭头仍可展开/收起子目录）；否则目录单击展开
   row.onclick = (e) => {
+    const hitTwisty = !!(canExpand && e.target && e.target.closest && e.target.closest(".twisty"));
+    if (hitTwisty) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleDir(node, row, children, depth);
+      return;
+    }
     if (e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
@@ -1648,6 +1835,7 @@ function collapseAllTree() {
   for (const r of tree.querySelectorAll(".node.expanded")) {
     r.classList.remove("expanded");
   }
+  state._openPaths = {};
 }
 
 /** 折叠某目录节点及其子树内所有已展开目录（仅隐藏展开态，不卸载已加载子节点）。 */
@@ -1685,11 +1873,43 @@ function _normTreePath(p) {
   return String(p || "").replace(/\//g, "\\");
 }
 
-function _setSearchMoreVisible(show) {
+let _searchMoreHintTimer = 0;
+
+function _setSearchMoreVisible(showBtn, hintText = "") {
   const wrap = $("#searchMoreWrap");
-  if (wrap) wrap.classList.toggle("hidden", !show);
   const btn = $("#searchMoreBtn");
-  if (btn) btn.disabled = false;
+  const hint = $("#searchMoreHint");
+  if (_searchMoreHintTimer) {
+    clearTimeout(_searchMoreHintTimer);
+    _searchMoreHintTimer = 0;
+  }
+  if (btn) {
+    btn.classList.remove("is-loading");
+    btn.disabled = false;
+    btn.textContent = t("treeSearchMore");
+    btn.classList.toggle("hidden", !showBtn);
+  }
+  if (hint) {
+    const msg = String(hintText || "").trim();
+    hint.textContent = msg;
+    hint.classList.toggle("hidden", !msg);
+    if (msg) {
+      _searchMoreHintTimer = setTimeout(() => {
+        _searchMoreHintTimer = 0;
+        const h = $("#searchMoreHint");
+        if (h) {
+          h.textContent = "";
+          h.classList.add("hidden");
+        }
+        const w = $("#searchMoreWrap");
+        const b = $("#searchMoreBtn");
+        if (w && b && b.classList.contains("hidden")) {
+          w.classList.add("hidden");
+        }
+      }, 3600);
+    }
+  }
+  if (wrap) wrap.classList.toggle("hidden", !showBtn && !String(hintText || "").trim());
 }
 
 /** 同步搜索选项勾选与 title（不触发搜索）。 */
@@ -1706,16 +1926,26 @@ function syncSearchOptionsChrome() {
     const lab = exactChk.closest("label");
     if (lab) lab.title = t("treeSearchExactTitle");
   }
+  const unchangedChk = $("#searchUnchangedChk");
+  if (unchangedChk) {
+    unchangedChk.checked = !!state.searchIncludeUnchanged;
+    const lab = unchangedChk.closest("label");
+    if (lab) {
+      lab.title = t("treeSearchIncludeUnchangedTitle");
+      lab.classList.toggle("hidden", isBrowseMode());
+    }
+  }
 }
 
 /**
  * 切换搜索选项。
- * 区分大小写/严格匹配是最宽结果的子集，后端走同一关键词缓存后内存过滤，
- * 这里仍调一次接口以刷新分页与 total，不会重新扫库。
+ * 区分大小写/严格匹配/显示无变化内容均按后端统一缓存过滤，
+ * 切换时刷新分页与 total。
  */
 function setSearchOption(key, value) {
   if (key === "case") state.searchCaseSensitive = !!value;
   else if (key === "exact") state.searchExact = !!value;
+  else if (key === "unchanged") state.searchIncludeUnchanged = !!value;
   else return;
   syncSearchOptionsChrome();
   if (_searchQuery) {
@@ -1745,28 +1975,33 @@ function syncTreeSearchChrome() {
 async function openTreeSearch({ focus = true } = {}) {
   const wrap = $("#treeSearchWrap");
   if (!wrap) return;
+  const openKey = _currentSearchPreheatKey();
   wrap.classList.add("is-open");
   syncTreeSearchChrome();
-  // 打开搜索框才触发内存索引预热；开启时需等准备完成才能输入搜索
-  const preheatSt = await ensureSearchPreheatForOpen();
-  // 若期间又被收起，不再抢焦点
-  if (!wrap.classList.contains("is-open")) return;
-  syncTreeSearchChrome();
-  renderSearchPreheatStatus();
   if (focus) {
     const input = $("#treeSearchInput");
-    if (input && preheatSt !== "started") {
+    if (input) {
+      input.readOnly = false;
       requestAnimationFrame(() => {
         if (!wrap.classList.contains("is-open")) return;
-        // 准备中 readOnly，仍可聚焦看状态；完成后可输入
         input.focus();
-        if (!input.readOnly) input.select();
+        if (input.value) input.select();
       });
     }
   }
+  // 后台触发内存索引预热，不阻塞用户/AI 立即输入
+  await ensureSearchPreheatForOpen();
+  if (!wrap.classList.contains("is-open") || !state.compared || _currentSearchPreheatKey() !== openKey) {
+    return;
+  }
+  syncTreeSearchChrome();
+  renderSearchPreheatStatus();
+  _maybeAutoRunPreheatSearch();
 }
 
 function collapseTreeSearch({ clear = false } = {}) {
+  _pendingPreheatSearchQuery = "";
+  _typedDuringPreheat = false;
   if (clear) clearTreeSearch({ keepInput: false });
   const wrap = $("#treeSearchWrap");
   if (wrap) wrap.classList.remove("is-open");
@@ -1795,12 +2030,19 @@ function clearTreeSearch({ keepInput = false } = {}) {
   _searchOffset = 0;
   _searchTotal = 0;
   _searchLoadingMore = false;
+  _pendingPreheatSearchQuery = "";
+  _typedDuringPreheat = false;
   const panel = $("#searchPanel");
   const list = $("#searchList");
   const meta = $("#searchMeta");
+  const moreHint = $("#searchMoreHint");
   if (panel) panel.classList.add("hidden");
   if (list) list.innerHTML = "";
   if (meta) meta.textContent = "";
+  if (moreHint) {
+    moreHint.textContent = "";
+    moreHint.classList.add("hidden");
+  }
   _setSearchMoreVisible(false);
   if (!keepInput) {
     const input = $("#treeSearchInput");
@@ -1809,8 +2051,14 @@ function clearTreeSearch({ keepInput = false } = {}) {
   syncTreeSearchChrome();
 }
 
-/** 仅同步清除钮显示，不触发搜索（搜索需回车确认）。 */
+/** 仅同步清除钮显示，预热中记录已有输入待就绪后自动搜索。 */
 function onTreeSearchInput() {
+  const input = $("#treeSearchInput");
+  const val = input ? String(input.value || "").trim() : "";
+  if (state.searchMemoryIndex && state.searchPreheat === "started") {
+    _typedDuringPreheat = !!val;
+    if (!val) _pendingPreheatSearchQuery = "";
+  }
   syncTreeSearchChrome();
 }
 
@@ -1825,11 +2073,12 @@ async function runTreeSearch(raw, { append = false } = {}) {
     clearTreeSearch({ keepInput: true });
     return;
   }
-  // 内存索引开启且仍在准备：必须等完成（打开搜索框时已触发）
+  // 内存索引开启且仍在准备：记录查询并在预热完毕后自动触发搜索
   if (state.searchMemoryIndex && state.searchPreheat === "started") {
+    _pendingPreheatSearchQuery = q;
     panel.classList.remove("hidden");
     list.innerHTML = "";
-    meta.textContent = t("searchPreheatStarted");
+    meta.textContent = t("searchPreheatPendingQuery", q);
     _setSearchMoreVisible(false);
     return;
   }
@@ -1873,9 +2122,15 @@ async function runTreeSearch(raw, { append = false } = {}) {
   } else {
     _searchLoadingMore = true;
     const moreBtn = $("#searchMoreBtn");
+    const moreHint = $("#searchMoreHint");
+    if (moreHint) {
+      moreHint.textContent = "";
+      moreHint.classList.add("hidden");
+    }
     if (moreBtn) {
       moreBtn.disabled = true;
-      moreBtn.textContent = t("treeSearchSearching");
+      moreBtn.classList.add("is-loading");
+      moreBtn.textContent = t("treeSearchLoadingMore");
     }
   }
 
@@ -1890,7 +2145,8 @@ async function runTreeSearch(raw, { append = false } = {}) {
       state.oldPath, state.newPath, q, SEARCH_PAGE_SIZE, offset,
       currentSearchSort(),
       !!state.searchCaseSensitive,
-      !!state.searchExact
+      !!state.searchExact,
+      !!state.searchIncludeUnchanged
     );
   } catch (err) {
     if (seq !== _searchSeq) return;
@@ -1903,8 +2159,19 @@ async function runTreeSearch(raw, { append = false } = {}) {
     _searchInFlight = false;
   }
   if (seq !== _searchSeq) return;
-  // 被取消的搜索：结果已无人需要，静默丢弃
-  if (res && res.cancelled) return;
+  // 被取消的搜索：结果已无人需要，静默丢弃；若为加载更多则复位按钮态
+  if (res && res.cancelled) {
+    if (append) {
+      _searchLoadingMore = false;
+      const moreBtn = $("#searchMoreBtn");
+      if (moreBtn) {
+        moreBtn.classList.remove("is-loading");
+        moreBtn.disabled = false;
+        moreBtn.textContent = t("treeSearchMore");
+      }
+    }
+    return;
+  }
 
   const clientMs = Math.max(0, Math.round(
     ((typeof performance !== "undefined" && performance.now)
@@ -1952,12 +2219,8 @@ async function runTreeSearch(raw, { append = false } = {}) {
   meta.textContent = truncated
     ? t("treeSearchTruncated", shown, total, q)
     : t("treeSearchMeta", shown, total, q, elapsedMs);
-  _setSearchMoreVisible(shown < total);
-  const moreBtn = $("#searchMoreBtn");
-  if (moreBtn) {
-    moreBtn.disabled = false;
-    moreBtn.textContent = t("treeSearchMore");
-  }
+  const appendHint = append ? t("treeSearchAppended", nodes.length, shown, total) : "";
+  _setSearchMoreVisible(shown < total, appendHint);
 }
 
 function loadMoreTreeSearch() {
@@ -2096,11 +2359,29 @@ function buildSearchItem(node, query) {
     : node.kind === "incomparable" ? t("incomparable") : fmtDelta(node.delta);
   const name = node.name || node.path || "";
   const path = node.path || "";
+  el.dataset.path = path;
+  const delInfo = getSessionDeletedInfo(path);
+  if (delInfo) el.classList.add("is-session-deleted");
   el.innerHTML =
     `<span class="si-name" title="${escapeHtml(name)}">${highlightQueryHtml(name, query)}</span>` +
+    _sessionDeletedTagHtml(delInfo) +
     `<span class="si-path" title="${escapeHtml(path)}">${formatSearchPathHtml(path, query)}</span>` +
     `<span class="si-delta ${kindClass}">${deltaText}</span>`;
-  el.onclick = () => locateTreePath(node.path);
+  el.onclick = async () => {
+    if (
+      !isBrowseMode() &&
+      node.kind !== "incomparable" &&
+      Number(node.delta) === 0
+    ) {
+      if (node.is_dir) {
+        const ok = await locateTreePath(node.path, { silent: true });
+        if (ok) return;
+      }
+      toastWarn(t("treeSearchLocateUnchanged", node.path || node.name || ""));
+      return;
+    }
+    locateTreePath(node.path);
+  };
   el.oncontextmenu = (e) => {
     e.preventDefault();
     openCtxMenu(e, node);
@@ -2147,7 +2428,9 @@ async function locateTreePath(targetPath, opts) {
           children.classList.contains("hidden") ||
           children.dataset.loaded !== "1";
         if (needOpen) {
-          row.click();
+          const twisty = row.querySelector(".twisty");
+          if (twisty) twisty.click();
+          else row.click();
           await waitForChildrenLoaded(children);
         }
       }
@@ -2341,11 +2624,43 @@ function openCtxMenu(e, node) {
       // 反查的目标是目录，文件行不给这一项
       findLinks.classList.toggle("hidden", !(node && node.is_dir));
     }
+    const dirWatch = menu.querySelector('[data-cmd="dir-watch"]');
+    if (dirWatch) {
+      dirWatch.classList.toggle("hidden", !(node && node.is_dir));
+    }
     const bulk = menu.querySelector('[data-cmd="delete-selected"]');
     if (bulk) {
       const n = treeSelectionCount();
       bulk.classList.toggle("hidden", n <= 1);
     }
+  }
+  // 隐藏孤立或连续的分组分隔线，避免文件行或跳过项菜单出现空分隔
+  const children = Array.from(menu.children);
+  const isItemVisible = (el) =>
+    el &&
+    el.classList.contains("ctx-item") &&
+    !el.classList.contains("hidden") &&
+    !el.classList.contains("ctx-skipped-hide");
+  for (let i = 0; i < children.length; i++) {
+    const ch = children[i];
+    if (!ch.classList.contains("ctx-divider")) continue;
+    let hasBefore = false;
+    for (let j = i - 1; j >= 0; j--) {
+      if (children[j].classList.contains("ctx-divider") && !children[j].classList.contains("hidden")) break;
+      if (isItemVisible(children[j])) {
+        hasBefore = true;
+        break;
+      }
+    }
+    let hasAfter = false;
+    for (let j = i + 1; j < children.length; j++) {
+      if (children[j].classList.contains("ctx-divider")) break;
+      if (isItemVisible(children[j])) {
+        hasAfter = true;
+        break;
+      }
+    }
+    ch.classList.toggle("hidden", !(hasBefore && hasAfter));
   }
   menu.classList.remove("hidden");
   // 贴着鼠标放，出界则往回收。
@@ -2383,6 +2698,10 @@ async function ctxCommand(cmd) {
     }
   } else if (cmd === "link-find") {
     openLinkFindDialog(fullPath(state.compareRoot, node.path));
+  } else if (cmd === "dir-watch") {
+    if (typeof openDirWatchDialogForPath === "function") {
+      openDirWatchDialogForPath(fullPath(state.compareRoot, node.path));
+    }
   } else if (cmd === "delete") {
     if (typeof addCompareNodeToPending === "function") {
       addCompareNodeToPending(node);
@@ -2399,18 +2718,6 @@ async function ctxCommand(cmd) {
       exitTreeMultiSelectAfterPendingAdd();
     } else {
       toast(t("deleteFail"), true);
-    }
-  } else if (cmd === "ask-ai") {
-    if (typeof askAiAboutNode === "function") {
-      askAiAboutNode(node);
-    } else {
-      toast(t("aiModuleMissing"), true);
-    }
-  } else if (cmd === "cleanup-ai") {
-    if (typeof startCompareCleanupFromNode === "function") {
-      startCompareCleanupFromNode(node);
-    } else {
-      toast(t("aiModuleMissing"), true);
     }
   }
 }
@@ -2433,7 +2740,9 @@ async function toggleDir(node, row, children, depth) {
   markPathOpen(node.path, true);
 
   // 已在 DOM 装过：直接显示
-  if (children.dataset.loaded === "1") return;
+  if (children.dataset.loaded === "1") {
+    return;
+  }
 
   // 会话 cache 命中：填 DOM，不打后端
   const hit = cachedChildren(node.path);
@@ -2527,7 +2836,7 @@ function _hoverGroupBigEnough(box) {
   const s = state._settings;
   const min = s && Number.isFinite(Number(s.ui_hover_group_min))
     ? Math.max(0, Number(s.ui_hover_group_min))
-    : 2;
+    : 10;
   if (min <= 0) return true;
   const rows = box.querySelectorAll(":scope > .node-group").length;
   return rows > min;
@@ -2559,3 +2868,391 @@ function _hoverGroupBigEnough(box) {
   });
   tree.addEventListener("mouseleave", _clearHoverGroup);
 })();
+
+// ---- 唯一后台活跃对比会话同步（启动询问 + 实时事件复用） ----
+
+function _normComparePath(p) {
+  return String(p || "").trim().replace(/\//g, "\\").toLowerCase();
+}
+
+function _pathBasename(p) {
+  const s = String(p || "").trim().replace(/[\\/]+$/, "");
+  if (!s) return "";
+  const idx = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+function _findSnapshotInsensitive(path) {
+  const key = _normComparePath(path);
+  if (!key) return null;
+  for (const s of state.snapshots || []) {
+    if (s && _normComparePath(s.path) === key) return s;
+  }
+  return null;
+}
+
+/**
+ * 确保后台活跃对比所涉及的快照已登记在当前界面快照列表中，
+ * 以便顶部「基准 / 当前」选择器与侧栏选中态完整展示（兼容外部目录快照）。
+ */
+async function _ensureSnapshotsImportedForCompare(paths) {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of paths || []) {
+    const p = String(raw || "").trim();
+    const k = _normComparePath(p);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    unique.push(p);
+  }
+  const missing = unique.filter((p) => !_findSnapshotInsensitive(p));
+  if (missing.length && state.api && typeof state.api.read_snapshot_infos === "function") {
+    try {
+      const res = await state.api.read_snapshot_infos(missing);
+      const items = (res && Array.isArray(res.items) && res.items) || [];
+      if (items.length) {
+        state.importedPaths = state.importedPaths || {};
+        for (const item of items) {
+          if (item && item.path) {
+            state.importedPaths[_normPath(item.path)] = item.path;
+          }
+        }
+        if (typeof mergeSnapshotLists === "function") {
+          state.snapshots = mergeSnapshotLists(state.snapshots || [], items);
+        } else {
+          state.snapshots = [...(state.snapshots || []), ...items];
+        }
+        if (typeof renderSnapshotList === "function") renderSnapshotList();
+      }
+    } catch (e) {}
+  }
+  return (paths || []).map((raw) => {
+    const hit = _findSnapshotInsensitive(raw);
+    return hit ? hit.path : String(raw || "").trim();
+  });
+}
+
+let _queuedBackendSync = null;
+
+function _flushQueuedBackendSync() {
+  if (!_queuedBackendSync || state.comparing) return;
+  const next = _queuedBackendSync;
+  _queuedBackendSync = null;
+  Promise.resolve().then(() => {
+    syncCompareFromBackend(next.active, next.opts);
+  });
+}
+
+/** 将后台活跃对比会话同步到主界面（对比或单快照浏览均复用后台已有缓存）。 */
+async function syncCompareFromBackend(active, opts) {
+  const o = opts || {};
+  if (!active || !active.old_path || !active.new_path) return false;
+  if (state.comparing) {
+    // 当前正在对比/浏览时先排队，待当前操作结束后再同步，避免改乱顶栏并丢弃本次同步
+    _queuedBackendSync = { active, opts: o };
+    return false;
+  }
+  const job = (async () => {
+    const resolved = await _ensureSnapshotsImportedForCompare([
+      active.old_path,
+      active.new_path,
+    ]);
+    const oldPath = resolved[0] || String(active.old_path || "");
+    const newPath = resolved[1] || String(active.new_path || "");
+    if (!oldPath || !newPath) return false;
+    if (state.comparing) {
+      _queuedBackendSync = { active, opts: o };
+      return false;
+    }
+
+    const sameAsCurrent =
+      state.compared &&
+      _normComparePath(state.oldPath) === _normComparePath(oldPath) &&
+      _normComparePath(state.newPath) === _normComparePath(newPath);
+    if (sameAsCurrent && !o.force) {
+      if (typeof updatePickers === "function") updatePickers();
+      if (typeof renderSnapshotList === "function") renderSnapshotList();
+      return true;
+    }
+
+    if (typeof clearPendingList === "function") clearPendingList();
+    state.oldPath = oldPath;
+    state.newPath = newPath;
+    if (typeof updatePickers === "function") updatePickers();
+    if (typeof renderSnapshotList === "function") renderSnapshotList();
+    await doCompare();
+    const synced =
+      !!state.compared &&
+      _normComparePath(state.oldPath) === _normComparePath(oldPath) &&
+      _normComparePath(state.newPath) === _normComparePath(newPath);
+    if (o.toastText && synced && typeof toast === "function") {
+      toast(o.toastText);
+    }
+    return synced;
+  })();
+  state._activeCompareSyncPromise = job;
+  try {
+    return await job;
+  } finally {
+    if (state._activeCompareSyncPromise === job) {
+      state._activeCompareSyncPromise = null;
+    }
+  }
+}
+
+function _formatCompareSyncSide(scannedAt, totalSize, fallbackPath) {
+  const ts = Number(scannedAt) || 0;
+  const sz = Number(totalSize);
+  const parts = [];
+  if (ts > 0) {
+    const ago = escapeHtml(fmtAgo(ts));
+    const isZh = typeof LANG === "string" ? LANG === "zh" : true;
+    parts.push(
+      isZh
+        ? `${escapeHtml(fmtTime(ts))}（${ago}）`
+        : `${escapeHtml(fmtTime(ts))} (${ago})`
+    );
+  } else {
+    parts.push(escapeHtml(_pathBasename(fallbackPath) || fallbackPath || ""));
+  }
+  if (Number.isFinite(sz) && sz > 0) {
+    parts.push(
+      `<span class="compare-sync-size">· ${escapeHtml(t("compareSyncSnapTotal", fmtBytes(sz)))}</span>`
+    );
+  }
+  return parts.join(" ");
+}
+
+function _populateCompareSyncDialog(info) {
+  if (!info) return;
+  const oldSnap = _findSnapshotInsensitive(info.old_path);
+  const newSnap = _findSnapshotInsensitive(info.new_path);
+  const isBrowse =
+    info.is_browse === true ||
+    (_normComparePath(info.old_path) &&
+      _normComparePath(info.old_path) === _normComparePath(info.new_path));
+
+  const subEl = $("#compareSyncSubtitle");
+  if (subEl) {
+    const src = String(info.source || "").toLowerCase();
+    subEl.textContent =
+      src && src !== "gui" ? t("compareSyncSubCli") : t("compareSyncSubPrev");
+  }
+
+  const rootText =
+    String(info.root || "").trim() ||
+    (newSnap && newSnap.root) ||
+    (oldSnap && oldSnap.root) ||
+    _pathBasename(info.new_path || info.old_path);
+  const rootEl = $("#compareSyncRoot");
+  if (rootEl) {
+    rootEl.textContent = rootText || "";
+    rootEl.title = rootText || "";
+  }
+
+  const modeEl = $("#compareSyncModeTag");
+  if (modeEl) {
+    modeEl.textContent = isBrowse
+      ? t("compareSyncModeBrowse")
+      : t("compareSyncModeCompare");
+  }
+
+  const oldTs = Number(info.old_scanned_at) || (oldSnap ? Number(oldSnap.scanned_at) || 0 : 0);
+  const newTs = Number(info.new_scanned_at) || (newSnap ? Number(newSnap.scanned_at) || 0 : 0);
+  const oldSize =
+    info.old_total_size != null
+      ? Number(info.old_total_size)
+      : oldSnap
+        ? snapshotDisplaySize(oldSnap)
+        : 0;
+  const newSize =
+    info.new_total_size != null
+      ? Number(info.new_total_size)
+      : newSnap
+        ? snapshotDisplaySize(newSnap)
+        : 0;
+  const oldNote = String(
+    info.old_note != null ? info.old_note : (oldSnap && oldSnap.note) || ""
+  ).trim();
+  const newNote = String(
+    info.new_note != null ? info.new_note : (newSnap && newSnap.note) || ""
+  ).trim();
+
+  const deltaEl = $("#compareSyncDelta");
+  if (deltaEl) {
+    deltaEl.classList.remove("is-grow", "is-shrink");
+    if (isBrowse) {
+      const sz = newSize || oldSize;
+      deltaEl.textContent = sz > 0 ? t("compareSyncBrowseSize", fmtBytes(sz)) : "";
+    } else if (info.total_delta != null && Number.isFinite(Number(info.total_delta))) {
+      const d = Number(info.total_delta);
+      deltaEl.textContent = fmtDelta(d);
+      if (d > 0) deltaEl.classList.add("is-grow");
+      else if (d < 0) deltaEl.classList.add("is-shrink");
+    } else {
+      deltaEl.textContent = "";
+    }
+  }
+
+  const oldRoleEl = $("#compareSyncOldRole");
+  if (oldRoleEl) {
+    oldRoleEl.textContent = isBrowse ? t("compareSyncRoleSingle") : t("pickOldLabel");
+  }
+  const oldCard = $("#compareSyncOldCard");
+  if (oldCard) oldCard.title = String(info.old_path || "");
+  const oldLine = $("#compareSyncOldLine");
+  if (oldLine) oldLine.innerHTML = _formatCompareSyncSide(oldTs, oldSize, info.old_path);
+  const oldNoteEl = $("#compareSyncOldNote");
+  if (oldNoteEl) {
+    if (oldNote) {
+      oldNoteEl.textContent = oldNote;
+      oldNoteEl.title = oldNote;
+      oldNoteEl.classList.remove("hidden");
+    } else {
+      oldNoteEl.textContent = "";
+      oldNoteEl.classList.add("hidden");
+    }
+  }
+
+  const newCard = $("#compareSyncNewCard");
+  if (newCard) {
+    newCard.classList.toggle("hidden", isBrowse);
+    newCard.title = String(info.new_path || "");
+  }
+  const newLine = $("#compareSyncNewLine");
+  if (newLine) newLine.innerHTML = _formatCompareSyncSide(newTs, newSize, info.new_path);
+  const newNoteEl = $("#compareSyncNewNote");
+  if (newNoteEl) {
+    if (!isBrowse && newNote) {
+      newNoteEl.textContent = newNote;
+      newNoteEl.title = newNote;
+      newNoteEl.classList.remove("hidden");
+    } else {
+      newNoteEl.textContent = "";
+      newNoteEl.classList.add("hidden");
+    }
+  }
+}
+
+/** 兼容尚不支持 <dialog closedby="any"> 的内核：要求按下与抬起均落在弹窗外部才轻触关闭。 */
+function _wireCompareSyncLightDismiss(dialog) {
+  if (!dialog || dialog.dataset.lightDismissBound === "1") return;
+  dialog.dataset.lightDismissBound = "1";
+  if ("closedBy" in HTMLDialogElement.prototype) return;
+  const isOutside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return (
+      e.clientX < r.left ||
+      e.clientX > r.right ||
+      e.clientY < r.top ||
+      e.clientY > r.bottom
+    );
+  };
+  let pressedOutside = false;
+  dialog.addEventListener("pointerdown", (e) => {
+    pressedOutside = isOutside(e);
+  });
+  dialog.addEventListener("pointerup", (e) => {
+    if (pressedOutside && isOutside(e) && dialog.open) {
+      dialog.close("skip");
+    }
+    pressedOutside = false;
+  });
+}
+
+/** 弹出原生模态对话框询问用户是否将后台已打开的对比树同步到主界面。 */
+async function promptSyncActiveCompare(active) {
+  if (!active || !active.old_path || !active.new_path) return "skip";
+  const dialog = $("#compareSyncDialog");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return "skip";
+  }
+  if (dialog.open) return "skip";
+
+  let currentInfo = Object.assign({}, active);
+  _populateCompareSyncDialog(currentInfo);
+  _wireCompareSyncLightDismiss(dialog);
+
+  const closeBtn = $("#compareSyncCloseBtn");
+  if (closeBtn) {
+    closeBtn.onclick = () => {
+      if (dialog.open) dialog.close("skip");
+    };
+  }
+  dialog.returnValue = "";
+
+  const choice = await new Promise((resolve) => {
+    let settled = false;
+
+    function cleanup() {
+      dialog.removeEventListener("close", onClose);
+      if (typeof offEvents === "function") offEvents();
+    }
+
+    const offEvents =
+      window.wsmcEvents && typeof window.wsmcEvents.on === "function"
+        ? window.wsmcEvents.on((event, payload) => {
+            if (settled || !dialog.open) return;
+            if (event === "compare-changed" && payload && payload.old_path && payload.new_path) {
+              currentInfo = Object.assign({}, payload);
+              _populateCompareSyncDialog(currentInfo);
+            } else if (event === "compare-closed") {
+              settled = true;
+              cleanup();
+              if (dialog.open) dialog.close("closed");
+              dialog.returnValue = "";
+              if (typeof toast === "function") toast(t("compareSyncClosed"));
+              resolve("closed");
+            }
+          })
+        : null;
+
+    function onClose() {
+      const val = dialog.returnValue;
+      dialog.returnValue = "";
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val === "sync" ? "sync" : "skip");
+    }
+
+    dialog.addEventListener("close", onClose);
+    dialog.showModal();
+  });
+
+  if (choice === "sync") {
+    await syncCompareFromBackend(currentInfo, { toastText: t("compareSyncDone") });
+  }
+  return choice;
+}
+
+/** 启动完成后检查唯一后台是否已有活跃对比会话，若有则询问是否同步到主界面。 */
+async function checkActiveCompareAtStartup() {
+  if (state.compared) return false;
+  let active = null;
+  let autoSyncForAi = false;
+  if (state.api && typeof state.api.get_backend_status === "function") {
+    try {
+      const st = await state.api.get_backend_status();
+      if (st && !st.error && st.active_compare && st.active_compare.old_path && st.active_compare.new_path) {
+        active = st.active_compare;
+        autoSyncForAi = st.gui_auto_sync_compare === true;
+      }
+    } catch (e) {}
+  }
+  if (!active && state._initialActiveCompare && state._initialActiveCompare.old_path && state._initialActiveCompare.new_path) {
+    active = state._initialActiveCompare;
+  }
+  if (!active) return false;
+  const sameAsCurrent =
+    state.compared &&
+    _normComparePath(state.oldPath) === _normComparePath(active.old_path) &&
+    _normComparePath(state.newPath) === _normComparePath(active.new_path);
+  if (sameAsCurrent) return false;
+  if (autoSyncForAi) {
+    await syncCompareFromBackend(active, { toastText: t("compareSyncDone") });
+    return true;
+  }
+  await promptSyncActiveCompare(active);
+  return true;
+}

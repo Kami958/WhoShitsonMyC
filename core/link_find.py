@@ -32,7 +32,11 @@ def fixed_drives() -> list[str]:
     try:
         import ctypes
 
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetLogicalDrives.argtypes = []
+        k32.GetLogicalDrives.restype = ctypes.c_uint32
+        k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        k32.GetDriveTypeW.restype = ctypes.c_uint32
         mask = int(k32.GetLogicalDrives())
     except Exception:  # noqa: BLE001 - 取不到盘符列表时当作没有可选盘
         return []
@@ -42,7 +46,7 @@ def fixed_drives() -> list[str]:
             continue
         root = f"{chr(ord('A') + i)}:\\"
         try:
-            kind = int(k32.GetDriveTypeW(ctypes.c_wchar_p(root)))
+            kind = int(k32.GetDriveTypeW(root))
         except Exception:  # noqa: BLE001
             continue
         if kind == _DRIVE_FIXED and os.path.isdir(root):
@@ -208,8 +212,9 @@ class LinkFind:
                         # 与内存，磁盘写满时还会直接失败。
                         self._set_phase("scan")
                         # 局部导入：设置层会反向依赖扫描层，放在模块顶部成环
-                        from .store import get_mft_procs
+                        from .store import resolve_scan_params
 
+                        scan_params = resolve_scan_params(src["root"])
                         matcher = _ScanMatcher(src["root"], self.target)
                         scan_to_snapshot(
                             src["root"],
@@ -217,7 +222,10 @@ class LinkFind:
                             progress=self._on_scan_progress,
                             cancel=self._cancel.is_set,
                             on_link=matcher.on_link,
-                            mft_procs=get_mft_procs() or None,
+                            workers=scan_params["workers"],
+                            mft_procs=scan_params["mft_procs"] or None,
+                            mft_read=scan_params["mft_read"] or None,
+                            no_mft=scan_params["no_mft"],
                         )
                         if self._cancel.is_set():
                             state = "cancelled"

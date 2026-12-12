@@ -5,15 +5,20 @@ from __future__ import annotations
 import os
 import time
 
-from core import applog, i18n, store, fs_delete
+from core import applog, delete_history, i18n, store, fs_delete
 from core.compress import (
     CompressError,
     drop_cache_for,
     ensure_db_path,
     is_session_cached,
 )
-from core.differ import Diff, DiffError, SearchCancelled
-from core.models import SNAPSHOT_FORMAT_VERSION
+from core.differ import (
+    Diff,
+    DiffError,
+    SearchCancelled,
+    build_diff_summary,
+    fallback_reason_for_meta as _fallback_reason,
+)
 from core.snapshot import SnapshotError
 from core.store_paths import _same_dir
 
@@ -21,7 +26,7 @@ from app.bootstrap import _delete_error_message
 
 
 def _session_key(old_path: str, new_path: str) -> tuple[str, str, str]:
-    """对比会话的缓存键：一对快照加上当前取数口径。
+    """对比会话的缓存键：一对绝对路径快照加上当前取数口径。
 
     切换文件大小来源后同一个快照对也要重开会话，否则已打开的对比会
     继续按旧口径显示数字和标签。
@@ -30,20 +35,11 @@ def _session_key(old_path: str, new_path: str) -> tuple[str, str, str]:
         basis = store.get_size_source()
     except Exception:  # noqa: BLE001
         basis = "actual"
-    return (old_path, new_path, basis)
-
-
-def _fallback_reason(meta) -> str:
-    """一侧没有实际占用的原因：``version`` 版本过低，``unrecorded`` 本次未采集。
-
-    两种原因在界面上说法不同：旧快照是「版本过低」，而最新版本的快照走
-    普通目录遍历时同样没有数据，那时说版本过低会与卡片上的版本号矛盾。
-    """
-    if getattr(meta, "actual_size_recorded", False):
-        return ""
-    if int(getattr(meta, "format_version", 0) or 0) < SNAPSHOT_FORMAT_VERSION:
-        return "version"
-    return "unrecorded"
+    return (
+        os.path.abspath(old_path) if old_path else "",
+        os.path.abspath(new_path) if new_path else "",
+        basis,
+    )
 
 
 class CompareMixin:
@@ -135,29 +131,6 @@ class CompareMixin:
             return {"error": i18n.t(
                 f"读取子目录失败：{exc}", f"Failed to read subfolder: {exc}")}
 
-    def _get_diff_children_for_modules(
-        self, old_path: str, new_path: str, parent: str
-    ) -> list:
-        """给 AI packing 注入：返回子节点 dict 列表（失败返回 []，不抛）。"""
-        try:
-            with self._diff_lock:
-                self._ensure_diff(old_path, new_path)
-                assert self._diff is not None
-                nodes = self._diff.compare_children(parent or "")
-                out: list = []
-                for n in nodes or []:
-                    if hasattr(n, "to_dict"):
-                        out.append(n.to_dict())
-                    elif isinstance(n, dict):
-                        out.append(n)
-                return out
-        except (DiffError, SnapshotError, CompressError) as exc:
-            applog.warn(f"module get_diff_children rejected: {exc}")
-            return []
-        except Exception as exc:  # noqa: BLE001
-            applog.exception("module get_diff_children failed", exc)
-            return []
-
     def search_diff(
         self,
         old_path: str,
@@ -168,6 +141,7 @@ class CompareMixin:
         sort: str = "delta-desc",
         case_sensitive: bool = False,
         exact: bool = False,
+        include_unchanged: bool = False,
     ) -> dict:
         """在当前对比会话中按名称/路径搜索，返回匹配的对比节点（可分页）。"""
         try:
@@ -184,6 +158,7 @@ class CompareMixin:
                         sort=str(sort or "delta-desc"),
                         case_sensitive=bool(case_sensitive),
                         exact=bool(exact),
+                        include_unchanged=bool(include_unchanged),
                     )
                 finally:
                     self._search_active = False
@@ -197,6 +172,7 @@ class CompareMixin:
                 "sort": str(sort or "delta-desc"),
                 "case_sensitive": bool(case_sensitive),
                 "exact": bool(exact),
+                "include_unchanged": bool(include_unchanged),
                 "truncated": bool(getattr(self._diff, "search_truncated", False)),
                 "elapsed_ms": elapsed_ms,
             }
@@ -357,71 +333,13 @@ class CompareMixin:
 
     @staticmethod
     def _summary(diff: Diff) -> dict:
-        """组装界面顶部概览所需的数据。
-
-        两侧的总数与差值必须同一口径，全部走 :meth:`Diff.side_total`。
-        选实际占用但两侧不齐时，构造时已整场降为逻辑占用，这里把
-        降级原因需要的材料（各侧版本号与是否采集）一并交给界面。
-        """
-        fallback = bool(getattr(diff, "_size_fallback", False))
-        # 每侧各自是否缺数据：只把真正缺的那一侧告诉界面，否则会出现
-        # 「一侧没采集」被说成「两侧都快照版本过低」，把用户指向错的快照。
-        source = getattr(diff, "_size_source", "actual")
-        old_reason = _fallback_reason(diff.old_meta)
-        new_reason = _fallback_reason(diff.new_meta)
-        # 口径一旦降级，实例上的取值就已经改成逻辑占用，不能再拿它当
-        # 「用户要的是实际占用」的证据，否则降级后两侧缺数据永远判不到，
-        # 说明句只能退成最模糊的那一条，甚至与快照版本徽标自相矛盾。
-        # 降级标记本身才是「用户原本要实际占用」的凭证。
-        wants_actual = fallback or source == "actual"
-        old_missing = wants_actual and not bool(
-            diff.old_meta.actual_size_recorded
-        )
-        new_missing = wants_actual and not bool(
-            diff.new_meta.actual_size_recorded
-        )
-        return {
-            "old": {
-                "root": diff.old_meta.root,
-                "scanned_at": diff.old_meta.scanned_at,
-                "total_size": diff.side_total(diff.old_meta),
-                "size_fallback": old_missing,
-                "fallback_reason": old_reason,
-                "format_version": diff.old_meta.format_version,
-                "actual_recorded": bool(diff.old_meta.actual_size_recorded),
-                "actual_unrecorded": int(
-                    diff.old_meta.actual_size_unrecorded or 0
-                ),
-                "skipped_count": len(diff.old_meta.skipped),
-                "skipped": list(diff.old_meta.skipped or []),
-            },
-            "new": {
-                "root": diff.new_meta.root,
-                "scanned_at": diff.new_meta.scanned_at,
-                "total_size": diff.side_total(diff.new_meta),
-                "size_fallback": new_missing,
-                "fallback_reason": new_reason,
-                "format_version": diff.new_meta.format_version,
-                "actual_recorded": bool(diff.new_meta.actual_size_recorded),
-                "actual_unrecorded": int(
-                    diff.new_meta.actual_size_unrecorded or 0
-                ),
-                "skipped_count": len(diff.new_meta.skipped),
-                "skipped": list(diff.new_meta.skipped or []),
-            },
-            "total_delta": diff.total_delta,
-            "size_source": getattr(diff, "_size_source", "actual"),
-            "size_fallback": fallback,
-            # 两侧原因不同时优先说版本过低，那是对比里更常见也更需重扫的原因
-            "fallback_reason": "version" if "version" in (old_reason, new_reason) else (
-                "unrecorded" if (old_reason or new_reason) else ""
-            ),
-        }
+        """组装界面顶部概览所需的数据（复用核心层统一实现）。"""
+        return build_diff_summary(diff)
 
     def check_pending_paths(self, items: list | None = None) -> dict:
         """批量评估「加入待删除」候选（不删文件、不入队）。
 
-        供 AI 提议 / 人工确认前过滤：删除白名单、扫描根、盘符根、范围外。
+        供人工确认前过滤：删除白名单、扫描根、盘符根、范围外。
         默认不因路径当前不存在而拒绝（真删时再校验）。
 
         每项 ``{root, rel|rel_path, name?, is_dir?}``；返回
@@ -498,20 +416,57 @@ class CompareMixin:
         session_root = str(diff.new_meta.root or "")
         if not session_root:
             return {"error": _delete_error_message("invalid_root"), "code": "invalid_root"}
+        full = ""
+        is_dir = False
+        known_size = 0
+        mode_str = "permanent" if bool(permanent) else "recycle"
+
+        def _record_hist(
+            status: str,
+            code: str,
+            error_msg: str,
+            *,
+            root_val: str = "",
+            path_val: str = "",
+        ) -> None:
+            delete_history.record_entry(
+                {
+                    "source": "gui",
+                    "op": "single",
+                    "mode": mode_str,
+                    "status": status,
+                    "path": path_val
+                    or full
+                    or (os.path.join(root_val, rel_path) if root_val and rel_path else (rel_path or root_val)),
+                    "root": root_val,
+                    "rel_path": rel_path,
+                    "is_dir": is_dir,
+                    "size": known_size,
+                    "code": code,
+                    "error": error_msg,
+                }
+            )
+            self._emit("delete-history-updated", {"count": 1})
+
         # 待删列表是按加入时的扫描根存的，用户可能切到另一块盘的对比后再执行。
         # 不能按当前会话的根去拼同名相对路径，否则会删到同一相对路径下的另一个文件。
         # 调用方必须把盘符根传上来，空值不接受：靠这里猜一个根正是要避开的误删路径。
         ask_root = str(root or "").strip()
         if not ask_root:
             applog.info("delete_path missing root | refused")
+            msg = _delete_error_message("invalid_root")
+            if rel_path:
+                _record_hist("failed", "invalid_root", msg, root_val=ask_root, path_val=rel_path)
             return {
-                "error": _delete_error_message("invalid_root"),
+                "error": msg,
                 "code": "invalid_root",
             }
         if not _same_dir(ask_root, session_root):
             applog.info("delete_path root mismatch | refused")
+            msg = _delete_error_message("root_mismatch")
+            _record_hist("failed", "root_mismatch", msg, root_val=ask_root)
             return {
-                "error": _delete_error_message("root_mismatch"),
+                "error": msg,
                 "code": "root_mismatch",
             }
         bl = store.get_delete_blacklist()
@@ -525,6 +480,24 @@ class CompareMixin:
 
         try:
             full = fs_delete.resolve_compare_target(session_root, rel_path)
+            try:
+                is_dir = os.path.isdir(fs_delete._extended_path(full))
+            except OSError:
+                is_dir = False
+            if self._diff is not None and hasattr(self._diff, "lookup_path_size"):
+                try:
+                    sz = self._diff.lookup_path_size(full)
+                    if sz is not None and int(sz) > 0:
+                        known_size = int(sz)
+                except Exception:  # noqa: BLE001
+                    pass
+            if known_size <= 0 and not is_dir:
+                try:
+                    st = os.lstat(fs_delete._extended_path(full))
+                    if int(getattr(st, "st_size", 0) or 0) > 0:
+                        known_size = int(st.st_size)
+                except OSError:
+                    pass
             fs_delete.delete_guarded(
                 full,
                 permanent=bool(permanent),
@@ -536,22 +509,37 @@ class CompareMixin:
         except fs_delete.DeleteError as exc:
             code = str(exc.message or exc)
             msg = _delete_error_message(code, root=session_root, rel_path=rel_path)
+            _record_hist("failed", code, msg, root_val=session_root)
             applog.info(f"delete_path denied/failed | code={code} permanent={bool(permanent)}")
             # code 给前端分类标注（missing / blacklist / …）；文案仍走 error
             return {"error": msg, "code": code}
         except OSError as exc:
             applog.exception("delete_path OSError", exc)
+            msg = _delete_error_message("os")
+            _record_hist("failed", "os", msg, root_val=session_root)
             return {
-                "error": _delete_error_message("os"),
+                "error": msg,
                 "code": "os",
             }
         except Exception as exc:  # noqa: BLE001
             applog.exception("delete_path failed", exc)
+            msg = _delete_error_message("fail")
+            _record_hist("failed", "fail", msg, root_val=session_root)
             return {
-                "error": _delete_error_message("fail"),
+                "error": msg,
                 "code": "fail",
             }
+        _record_hist("ok", "", "", root_val=session_root, path_val=full)
         applog.info(f"delete_path ok | permanent={bool(permanent)}")
+        if rel_path:
+            self._emit(
+                "paths-deleted",
+                {
+                    "root": session_root,
+                    "rel_paths": [rel_path],
+                    "permanent": bool(permanent),
+                },
+            )
         return {
             "ok": True,
             "path": full,

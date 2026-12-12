@@ -17,8 +17,8 @@ def test_abs_under_root_drive_root():
     assert abs_under_root("C:\\", "Users") == "C:\\Users"
     assert abs_under_root("C:", "Users") == "C:\\Users"
     assert abs_under_root("C:\\", "") == "C:"
-    assert link_norm(abs_under_root("C:\\", "Users\\666")) == link_norm(
-        "C:\\Users\\666"
+    assert link_norm(abs_under_root("C:\\", "Users\\alice")) == link_norm(
+        "C:\\Users\\alice"
     )
     assert link_norm("C:\\\\Users") == link_norm("C:\\Users")
     assert link_norm("") == ""

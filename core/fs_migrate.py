@@ -24,24 +24,30 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
+from . import applog
 from . import fs_delete
 from . import migrate_journal
 from .fs_delete import is_drive_root, normalize_abs
+from .fs_paths import _stat_is_reparse, is_reparse_entry
 
 # 下面这些名字的实现已拆到 migrate_fs / migrate_links / migrate_history,
 # 这里再导入一遍，旧的 core.fs_migrate.xxx 引用路径继续可用。
 from .migrate_fs import (
     MigrateError,
+    _CALLBACK_MIN_SIZE,
     _LONG_AT,
     _LONG_PREFIX,
     _copy_file,
+    _copy_file_win_ex,
     _copy_one,
     _copy_workers,
     _drop_path,
     _fs_path,
+    _is_cross_physical_disk,
     _is_link,
     _is_reparse,
     _link_target,
+    _make_cancel_flag,
     _path_key,
     _rebuild_link,
     _rmtree,
@@ -87,6 +93,7 @@ from .migrate_history import (
     record_history,
 )
 
+from . import migrate_acl
 from .migrate_locks import holder_names
 from .migrate_watch import ChangeWatcher
 
@@ -102,6 +109,7 @@ _DEFAULT_MIGRATE_OPTIONS = {
     "converge_rounds": 3,
     "quiet_seconds": 2.0,
     "settle_seconds": 3.0,
+    "preserve_acl": True,
 }
 
 # 切换之后的收尾最多等多久：目录一直被写时不能无限等下去。
@@ -112,37 +120,86 @@ _MAX_HINT_FILES = 10
 _MAX_LOCK_PATHS = 64
 
 
-# 备份后缀：原目录让位时追加。默认中文，应用层经 set_backup_suffix 按界面语言设置。
+# 备份后缀：原目录让位时追加。默认中文，应用层经 set_backup_suffix 或 suffix_scope 按语言设置。
+from contextlib import contextmanager as _contextmanager
+from contextvars import ContextVar as _ContextVar
+
 _BACKUP_SUFFIX = " 原目录备份"
 _active_backup_suffix = _BACKUP_SUFFIX
+_backup_suffix_ctx: _ContextVar[str | None] = _ContextVar("wsmc_backup_suffix", default=None)
 
 
 def set_backup_suffix(suffix: str) -> None:
-    """设置备份目录后缀（按界面语言）。语言切换时调用。"""
+    """设置全局默认备份目录后缀（按界面语言）。"""
     global _active_backup_suffix
     _active_backup_suffix = (suffix or "").strip() or _BACKUP_SUFFIX
 
 
-def unique_backup_path(source: str) -> str:
+def _current_backup_suffix(override: str | None = None) -> str:
+    if override and override.strip():
+        return override
+    scoped = _backup_suffix_ctx.get()
+    if scoped is not None:
+        return scoped
+    return _active_backup_suffix
+
+
+def unique_backup_path(source: str, *, suffix: str | None = None) -> str:
     """为让位生成唯一备份路径（``source + 备份后缀``，冲突则加序号）。"""
-    return _unique_path(normalize_abs(source).rstrip("\\/") + _active_backup_suffix)
+    return _unique_path(normalize_abs(source).rstrip("\\/") + _current_backup_suffix(suffix))
 
 
 # 旧迁移后缀：换了存放位置后，追加给原来那份数据。默认中文，
-# 应用层经 set_old_target_suffix 按界面语言设置。
+# 应用层经 set_old_target_suffix 或 suffix_scope 按语言设置。
 _OLD_TARGET_SUFFIX = " 旧迁移"
 _active_old_target_suffix = _OLD_TARGET_SUFFIX
+_old_target_suffix_ctx: _ContextVar[str | None] = _ContextVar("wsmc_old_target_suffix", default=None)
 
 
 def set_old_target_suffix(suffix: str) -> None:
-    """设置旧迁移目录后缀（按界面语言）。语言切换时调用。"""
+    """设置全局默认旧迁移目录后缀（按界面语言）。"""
     global _active_old_target_suffix
     _active_old_target_suffix = (suffix or "").strip() or _OLD_TARGET_SUFFIX
 
 
-def unique_old_target_path(target: str) -> str:
+def _current_old_target_suffix(override: str | None = None) -> str:
+    if override and override.strip():
+        return override
+    scoped = _old_target_suffix_ctx.get()
+    if scoped is not None:
+        return scoped
+    return _active_old_target_suffix
+
+
+def unique_old_target_path(target: str, *, suffix: str | None = None) -> str:
     """为旧迁移目录生成唯一路径（``target + 旧迁移后缀``，冲突则加序号）。"""
-    return _unique_path(normalize_abs(target).rstrip("\\/") + _active_old_target_suffix)
+    return _unique_path(normalize_abs(target).rstrip("\\/") + _current_old_target_suffix(suffix))
+
+
+@_contextmanager
+def suffix_scope(
+    *,
+    backup_suffix: str | None = None,
+    old_target_suffix: str | None = None,
+):
+    """在当前线程/请求上下文内隔离备份与旧迁移后缀，避免并发语言切换串扰。"""
+    tok_b = (
+        _backup_suffix_ctx.set(backup_suffix)
+        if (backup_suffix and backup_suffix.strip())
+        else None
+    )
+    tok_o = (
+        _old_target_suffix_ctx.set(old_target_suffix)
+        if (old_target_suffix and old_target_suffix.strip())
+        else None
+    )
+    try:
+        yield
+    finally:
+        if tok_o is not None:
+            _old_target_suffix_ctx.reset(tok_o)
+        if tok_b is not None:
+            _backup_suffix_ctx.reset(tok_b)
 
 
 def validate_migrate(source: str, dest: str) -> dict:
@@ -288,12 +345,19 @@ def free_space_ok(source: str, dest: str) -> bool:
     return total_bytes <= query_free_size(dest)
 
 
-# 在途复制任务的上限：走到哪算哪，内存与文件总数无关。
+# 在途复制任务的基础上限：按线程数动态放大，内存仍与文件总数无关。
 _MAX_PENDING = 64
+
+# 零碎小文件微批打包上限：降低海量小文件下的线程池 Future 与 wait 调度开销。
+_SMALL_BATCH_COUNT = 24
+_SMALL_BATCH_BYTES = 4 * 1024 * 1024
 
 # 进度事件的最小间隔。每个文件推一次会让前端往返成为瓶颈：一次 1.74 毫秒，
 # 一万五千个文件就是 26 秒。收尾那条强制发出，数字不会停在半路。
 _PROGRESS_MIN_GAP_S = 0.12
+
+# 等待在途任务时的取消轮询间隔，保证阻塞等待大文件时也能迅速同步 pbCancel。
+_REAP_POLL_S = 0.05
 
 
 def _copy_tree(
@@ -304,21 +368,14 @@ def _copy_tree(
     cancel: Callable[[], bool],
     refresh: bool = False,
     changed: Callable[[], bool] | None = None,
+    workers: int | None = None,
+    unbuffered: bool | None = None,
 ) -> dict:
     """逐文件复制，进度回调 ``{done_files, total_files, bytes_done, total_bytes, current}``。
 
-    文件交给线程池并行复制，一份一个任务、在途数量封顶，内存与文件数
-    无关。链接目录不进去复制内容，只在目标侧按原样重建链接，避免同一份
-    数据在目标侧变成两份。链接文件先试重建，建不成但目标还在就按内容
-    复制，只有目标也不存在（悬空链接）才跳过。返回 ``{links, copied, skipped}``，
-    三项都是相对路径列表：重建为链接的、退化成按内容复制的、没复制的。
-
-    ``refresh=True`` 时目标侧已存在、且大小与修改时间都一致的文件不再
-    复制，只补上一次复制期间新增或改动过的。判定口径与 ``_verify`` 一致，
-    补掉的正好是校验会报出来的那些差异。
-
-    ``changed`` 是「作废模式」用的探子：每处理一个文件问一次，返回真就
-    抛 ``blocked``，由调用方去查是谁在写、把复制产物清掉。
+    采用 ``os.scandir`` 栈式遍历复用目录项自带的大小/时间戳/重解析点属性、预建子目录，
+    小文件按微批送线程池以压低调度开销，大文件独立提交并实时回报块级在途字节；
+    Windows 下通过共享 ``pbCancel`` 标志位实现在途复制毫秒级中断与半成品清理。
     """
     total_files, total_bytes = _walk_total(src, cancel=cancel)
     done_files = 0
@@ -326,13 +383,43 @@ def _copy_tree(
     links: list[str] = []
     copied: list[str] = []
     skipped: list[str] = []
-    pending: dict[Future, tuple[str, int]] = {}
+    # Future -> (文件数, 总字节, 展示用最后一条相对路径, 大文件在途键或 None)
+    pending: dict[Future, tuple[int, int, str, str | None]] = {}
     last_emit = 0.0
-    # 在途文件已经写出去的字节。单个大文件要几十秒才写完，光靠文件完成时
-    # 累加会让进度长时间定格，所以把在途的这份也并进上报值。复制线程累加，
-    # 收任务的循环和上报都在主线程，两边用一把锁护住。
+    # 在途大文件已经写出去的字节。复制线程累加，收任务循环和上报在主线程，用锁护住。
     inflight: dict[str, int] = {}
     lock = threading.Lock()
+    cancel_flag = _make_cancel_flag()
+    # 记录首个非取消根因（如 write_policy="abort" 的 blocked 或真实 IO 异常），
+    # 防止共享 cancel_flag 唤醒其他工作线程先报 cancelled 掩盖根因。
+    stop_reason: list[str] = [""]
+    first_error: list[BaseException | None] = [None]
+
+    def _mark_stopped(reason: str = "", exc: BaseException | None = None) -> None:
+        with lock:
+            if reason and not stop_reason[0]:
+                stop_reason[0] = reason
+            if exc is not None and first_error[0] is None:
+                first_error[0] = exc
+        if cancel_flag is not None:
+            cancel_flag.value = 1
+
+    def _check_abort() -> None:
+        if cancel and cancel():
+            _mark_stopped("cancelled")
+            raise MigrateError("cancelled")
+        if changed and changed():
+            _mark_stopped("blocked")
+            raise MigrateError("blocked")
+        with lock:
+            reason = stop_reason[0]
+            err = first_error[0]
+        if reason == "cancelled":
+            raise MigrateError("cancelled")
+        if reason == "blocked":
+            raise MigrateError("blocked")
+        if err is not None:
+            raise err
 
     def _emit(current: str, *, force: bool = False) -> None:
         nonlocal last_emit
@@ -357,107 +444,287 @@ def _copy_tree(
         )
 
     def _chunk_reporter(key: str) -> Callable[[int], None]:
-        """造一个块级回调：把这一块并进这个任务的在途字节，再报一次进度。"""
+        """造一个块级回调：把这一块增量并进这个任务的在途字节，再报一次进度。"""
         def _add(n: int) -> None:
             with lock:
-                inflight[key] = inflight.get(key, 0) + n
+                cur = inflight.get(key, 0) + n
+                inflight[key] = cur if cur > 0 else 0
             _emit(key)
         return _add
 
-    def _count(key: str, size: int) -> None:
+    def _count_many(key: str, count: int, size: int, inflight_key: str | None = None) -> None:
         nonlocal done_files, bytes_done
         with lock:
-            inflight.pop(key, None)
-        done_files += 1
-        bytes_done += max(size, 0)
+            if inflight_key is not None:
+                inflight.pop(inflight_key, None)
+            done_files += count
+            bytes_done += max(size, 0)
         _emit(key)
 
+    def _is_cancel_exc(exc: BaseException) -> bool:
+        return isinstance(exc, MigrateError) and exc.message == "cancelled"
+
     def _reap() -> None:
-        """收掉一个已完成的任务，把文件数与字节数累加进来。"""
+        """收掉至少一个已完成的任务，期间按 50ms 轮询取消/变更并区分根因异常。"""
         if not pending:
             return
-        done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
-        for fut in done:
-            key, size = pending.pop(fut)
-            try:
-                fut.result()
-            except BaseException as exc:  # noqa: BLE001 - 原样上抛给调用方
+        while pending:
+            _check_abort()
+            done, _ = wait(
+                list(pending), timeout=_REAP_POLL_S, return_when=FIRST_COMPLETED
+            )
+            if not done:
+                continue
+            errors: list[BaseException] = []
+            for fut in done:
+                count, size, key, inflight_key = pending.pop(fut)
+                try:
+                    fut.result()
+                except BaseException as exc:  # noqa: BLE001 - 收集本轮全部错误再选根因上抛
+                    errors.append(exc)
+                    continue
+                _count_many(key, count, size, inflight_key)
+            if errors:
+                root_exc = next((e for e in errors if not _is_cancel_exc(e)), None)
+                if root_exc is not None:
+                    reason = (
+                        "blocked"
+                        if isinstance(root_exc, MigrateError)
+                        and root_exc.message == "blocked"
+                        else "error"
+                    )
+                    _mark_stopped(reason, root_exc)
+                else:
+                    _mark_stopped()
                 if cancel and cancel():
-                    raise MigrateError("cancelled") from exc
-                raise
-            _count(key, size)
+                    raise MigrateError("cancelled") from errors[0]
+                with lock:
+                    recorded_reason = stop_reason[0]
+                    recorded_err = first_error[0]
+                if (changed and changed()) or recorded_reason == "blocked":
+                    raise MigrateError("blocked") from (root_exc or errors[0])
+                if root_exc is not None:
+                    raise root_exc
+                if recorded_err is not None:
+                    raise recorded_err
+                raise errors[0]
+            return
 
-    pool = ThreadPoolExecutor(
-        max_workers=_copy_workers(dst), thread_name_prefix="migrate-copy"
+    dst_is_new = not os.path.lexists(_fs_path(dst))
+    target_absent = (not refresh) and dst_is_new
+    # 自动模式下预先判定整棵树是否跨物理磁盘：同物理盘直接固定 False（走普通内核复制），
+    # 跨双物理盘保持 None，交由 _copy_one 仅对 >=256MB 大文件自动开启无缓冲直写。
+    tree_unbuffered = (
+        (None if _is_cross_physical_disk(src, dst) else False)
+        if unbuffered is None
+        else unbuffered
     )
-    try:
-        _emit(src, force=True)
-        for dirpath, dirnames, filenames in os.walk(src, onerror=_walk_error):
+
+    def _copy_small_batch(items: list[tuple[str, str, int]]) -> None:
+        """批量复制一组零碎小文件，每文件前检查取消与写入变更，内核调用共享 pbCancel。"""
+        inner_cancel = None if cancel_flag is not None else cancel
+        for s_path, d_path, sz in items:
             if cancel and cancel():
+                _mark_stopped("cancelled")
                 raise MigrateError("cancelled")
             if changed and changed():
+                _mark_stopped("blocked")
                 raise MigrateError("blocked")
-            rel = os.path.relpath(dirpath, src)
-            out_dir = dst if rel == "." else os.path.join(dst, rel)
-            os.makedirs(_fs_path(out_dir), exist_ok=True)
-            for name in filenames:
-                if cancel and cancel():
-                    raise MigrateError("cancelled")
-                if changed and changed():
-                    raise MigrateError("blocked")
+            if cancel_flag is not None and bool(cancel_flag.value):
+                raise MigrateError("cancelled")
+            try:
+                _copy_one(
+                    s_path,
+                    d_path,
+                    sz,
+                    cancel=inner_cancel,
+                    cancel_flag=cancel_flag,
+                    on_chunk=None,
+                    unbuffered=tree_unbuffered,
+                    target_known_absent=target_absent,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if not _is_cancel_exc(exc):
+                    _mark_stopped("error", exc)
+                raise
+
+    def _copy_large(
+        s_path: str, d_path: str, sz: int, reporter: Callable[[int], None]
+    ) -> None:
+        """单独复制大文件或大小未知文件，异常时立即拉闸通知其他在途任务与主线程。"""
+        if cancel and cancel():
+            _mark_stopped("cancelled")
+            raise MigrateError("cancelled")
+        if changed and changed():
+            _mark_stopped("blocked")
+            raise MigrateError("blocked")
+        if cancel_flag is not None and bool(cancel_flag.value):
+            raise MigrateError("cancelled")
+        try:
+            _copy_one(
+                s_path,
+                d_path,
+                sz,
+                cancel=cancel,
+                cancel_flag=cancel_flag,
+                on_chunk=reporter,
+                unbuffered=tree_unbuffered,
+                target_known_absent=target_absent,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            if not _is_cancel_exc(exc):
+                _mark_stopped("error", exc)
+            raise
+
+    max_workers = max(1, int(workers)) if workers is not None else _copy_workers(dst, src)
+    max_pending = max(_MAX_PENDING, max_workers * 16)
+    pool = ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="migrate-copy"
+    )
+    finished_ok = False
+    try:
+        _emit(src, force=True)
+        os.makedirs(_fs_path(dst), exist_ok=True)
+        # 栈元素：(相对目录前缀, 源逻辑路径, 目标逻辑路径)
+        stack: list[tuple[str, str, str]] = [("", src, dst)]
+        small_batch: list[tuple[str, str, int]] = []
+        small_bytes = 0
+        small_last_key = ""
+
+        def _flush_small_batch() -> None:
+            nonlocal small_batch, small_bytes, small_last_key
+            if not small_batch:
+                return
+            while len(pending) >= max_pending:
+                _reap()
+            batch = small_batch
+            b_count = len(batch)
+            b_bytes = small_bytes
+            b_key = small_last_key
+            small_batch = []
+            small_bytes = 0
+            small_last_key = ""
+            pending[pool.submit(_copy_small_batch, batch)] = (
+                b_count,
+                b_bytes,
+                b_key,
+                None,
+            )
+
+        while stack:
+            _check_abort()
+            rel, dirpath, out_dir = stack.pop()
+            try:
+                with os.scandir(_fs_path(dirpath)) as it:
+                    entries = list(it)
+            except OSError as exc:
+                _walk_error(exc)
+                continue
+
+            sub_dirs: list[tuple[str, str, str]] = []
+            for entry in entries:
+                _check_abort()
+                name = entry.name
+                # 保持逻辑路径干净，不把 scandir(_fs_path(...)) 的 \\?\ 前缀透传给上层或链接重建
                 s = os.path.join(dirpath, name)
                 d = os.path.join(out_dir, name)
-                key = os.path.join(rel, name) if rel != "." else name
-                if _is_link(s):
+                key = os.path.join(rel, name) if rel else name
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    attrs = int(getattr(st, "st_file_attributes", 0))
+                    is_rep = _stat_is_reparse(st)
+                    is_dir = (
+                        bool(attrs & 0x10)
+                        or entry.is_dir(follow_symlinks=False)
+                        or (is_rep and entry.is_dir(follow_symlinks=True))
+                    )
+                except OSError:
+                    st = None
+                    is_rep = is_reparse_entry(entry)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False) or (
+                            is_rep and entry.is_dir(follow_symlinks=True)
+                        )
+                    except OSError:
+                        is_dir = False
+
+                if is_dir:
+                    if not is_rep:
+                        # 预创建目标子目录，避免并发写文件时重复检查或竞争建目录
+                        os.makedirs(_fs_path(d), exist_ok=True)
+                        sub_dirs.append((key, s, d))
+                        continue
                     if refresh and os.path.lexists(_fs_path(d)):
-                        # 补差异时链接已经建好，不重复建
                         links.append(key)
-                    elif _rebuild_link(s, d, _link_target(s), is_dir=False):
+                        continue
+                    target = _link_target(s)
+                    if target and _rebuild_link(s, d, target, is_dir=True):
                         links.append(key)
-                    elif os.path.exists(_fs_path(s)):
-                        # 建不出链接（没权限）：退回复制内容，数据照旧到得了目标侧
-                        _copy_file(s, d, cancel=cancel)
-                        copied.append(key)
                     else:
                         skipped.append(key)
-                    _count(key, _size_of(s))
                     continue
-                size = _size_of(s)
-                if refresh and _up_to_date(s, d, size):
-                    _count(key, size)
-                    continue
-                while len(pending) >= _MAX_PENDING:
-                    _reap()
-                with lock:
-                    inflight[key] = 0
-                pending[
-                    pool.submit(
-                        _copy_one, s, d, size, cancel=cancel, on_chunk=_chunk_reporter(key)
-                    )
-                ] = (key, size)
-            keep: list[str] = []
-            for name in dirnames:
-                p = os.path.join(dirpath, name)
-                if not _is_reparse(p):
-                    keep.append(name)
-                    continue
-                key = os.path.join(rel, name) if rel != "." else name
-                out = os.path.join(out_dir, name)
-                if refresh and os.path.lexists(_fs_path(out)):
-                    # 补差异时链接已经建好，不重复建
-                    links.append(key)
-                    continue
-                target = _link_target(p)
-                if target and _rebuild_link(p, out, target, is_dir=True):
-                    links.append(key)
+
+                if is_rep:
+                    # 重解析点文件：优先按链接重建，无权时退化为内容复制，悬空链接跳过
+                    target = _link_target(s)
+                    if target:
+                        if refresh and os.path.lexists(_fs_path(d)):
+                            links.append(key)
+                        elif _rebuild_link(s, d, target, is_dir=False):
+                            links.append(key)
+                        elif os.path.exists(_fs_path(s)):
+                            _copy_file(s, d, cancel=cancel)
+                            copied.append(key)
+                        else:
+                            skipped.append(key)
+                        link_sz = int(st.st_size) if st is not None else 0
+                        _count_many(key, 1, link_sz)
+                        continue
+
+                if st is not None:
+                    size = int(st.st_size)
+                    src_mtime: float | None = float(st.st_mtime)
                 else:
-                    skipped.append(key)
-            dirnames[:] = keep
+                    try:
+                        size = int(os.path.getsize(_fs_path(s)))
+                    except OSError:
+                        size = -1
+                    src_mtime = None
+                if refresh and size >= 0 and _up_to_date(s, d, size, src_mtime=src_mtime):
+                    _count_many(key, 1, size)
+                    continue
+
+                if 0 <= size < _CALLBACK_MIN_SIZE:
+                    small_batch.append((s, d, size))
+                    small_bytes += size
+                    small_last_key = key
+                    if (
+                        len(small_batch) >= _SMALL_BATCH_COUNT
+                        or small_bytes >= _SMALL_BATCH_BYTES
+                    ):
+                        _flush_small_batch()
+                else:
+                    # 大文件或大小未知：先刷小批次再单独提交，保住独立进度上报与不堵队列
+                    _flush_small_batch()
+                    while len(pending) >= max_pending:
+                        _reap()
+                    with lock:
+                        inflight[key] = 0
+                    pending[
+                        pool.submit(_copy_large, s, d, size, _chunk_reporter(key))
+                    ] = (1, max(size, 0), key, key)
+
+            # 保持遍历顺序与原有习惯相近（倒序入栈使先遇到的目录先弹出）
+            for item in reversed(sub_dirs):
+                stack.append(item)
+
+        _flush_small_batch()
         while pending:
             _reap()
+        finished_ok = True
     finally:
-        # 在途的那几个不打断（每个都是系统调用一次拷完，最多百来毫秒），
-        # 排队中的直接丢掉。
+        if not finished_ok:
+            _mark_stopped()
         pool.shutdown(wait=True, cancel_futures=True)
     if progress:
         progress(
@@ -483,14 +750,17 @@ def _next_file(
     return item, _path_key(item[0])
 
 
-def _up_to_date(src: str, dst: str, size: int) -> bool:
+def _up_to_date(
+    src: str, dst: str, size: int, *, src_mtime: float | None = None
+) -> bool:
     """目标侧这份文件是否已经和源一致（大小与修改时间）。
 
     判定口径与 ``_verify`` 一致：补差异放过的东西，校验也必须放过。
     """
     try:
         st = os.stat(_fs_path(dst))
-        src_mtime = os.stat(_fs_path(src)).st_mtime
+        if src_mtime is None:
+            src_mtime = os.stat(_fs_path(src)).st_mtime
     except OSError:
         return False
     if st.st_size != size:
@@ -612,6 +882,9 @@ def _migrate_options(options: dict | None) -> dict:
         "converge_rounds": _clamp_int(raw.get("converge_rounds"), 1, 10, 3),
         "quiet_seconds": _clamp_float(raw.get("quiet_seconds"), 1.0, 10.0, 2.0),
         "settle_seconds": _clamp_float(raw.get("settle_seconds"), 1.0, 10.0, 3.0),
+        "preserve_acl": bool(
+            raw.get("preserve_acl", _DEFAULT_MIGRATE_OPTIONS["preserve_acl"])
+        ),
     }
 
 
@@ -669,6 +942,38 @@ def _changed_procs(src: str, rels) -> list[str]:
     return _holder_names_for([os.path.join(src, rel) for rel in (rels or [])])
 
 
+def _ensure_parent_dirs(
+    dst_root: str, rel: str, synced_info: dict[str, set[str]] | None
+) -> None:
+    """增量同步创建文件前逐级建立缺失的中间目录并登记到 ``new_dirs``。"""
+    parent_rel = os.path.dirname(rel.replace("/", "\\").strip("\\"))
+    if not parent_rel or parent_rel == ".":
+        return
+    parts = [p for p in parent_rel.split("\\") if p and p != "."]
+    cur_rel = ""
+    for part in parts:
+        cur_rel = os.path.join(cur_rel, part) if cur_rel else part
+        cur_dst = os.path.join(dst_root, cur_rel)
+        if not os.path.lexists(_fs_path(cur_dst)):
+            if synced_info is not None:
+                synced_info.setdefault("new_dirs", set()).add(cur_rel)
+            os.makedirs(_fs_path(cur_dst), exist_ok=True)
+
+
+def _log_acl_warnings(op: str, dst: str, meta_ctx: dict | None) -> None:
+    """当元数据/ACL 同步存在局部失败条目时记录可排查的告警日志。"""
+    if not meta_ctx:
+        return
+    failed = int(meta_ctx.get("acl_failed") or 0)
+    if failed <= 0:
+        return
+    applog.warn(
+        f"migrate acl partial failed | op={op} dst={dst} "
+        f"applied={int(meta_ctx.get('acl_applied') or 0)} "
+        f"failed={failed} admin={bool(meta_ctx.get('admin_mode'))}"
+    )
+
+
 def _sync_changes(
     src: str,
     dst: str,
@@ -676,6 +981,7 @@ def _sync_changes(
     *,
     cancel: Callable[[], bool],
     delete_missing: bool = True,
+    synced_info: dict[str, set[str]] | None = None,
 ) -> int:
     """按变更清单把源侧的变化同步到目标侧，返回处理的条目数。
 
@@ -701,6 +1007,7 @@ def _sync_changes(
             # 链接：目标侧先弄干净，再按原样重建
             if os.path.lexists(_fs_path(d)):
                 _drop_path(d)
+            _ensure_parent_dirs(dst, rel, synced_info)
             is_dir = os.path.isdir(_fs_path(s))
             if _rebuild_link(s, d, _link_target(s), is_dir=is_dir):
                 done += 1
@@ -715,12 +1022,20 @@ def _sync_changes(
             done += 1
             continue
         if os.path.isdir(_fs_path(s)):
+            _ensure_parent_dirs(dst, rel, synced_info)
+            existed = os.path.lexists(_fs_path(d))
             _copy_tree(s, d, progress=None, cancel=cancel, refresh=True)
+            if synced_info is not None:
+                bucket = "touched_dirs" if existed else "new_dirs"
+                synced_info.setdefault(bucket, set()).add(rel)
             done += 1
             continue
+        _ensure_parent_dirs(dst, rel, synced_info)
         size = _size_of(s)
         if not _up_to_date(s, d, size):
             _copy_one(s, d, size, cancel=cancel)
+        if synced_info is not None:
+            synced_info.setdefault("files", set()).add(rel)
         done += 1
     return done
 
@@ -752,6 +1067,9 @@ def _settle(
     progress: Callable[[dict], None] | None = None,
     delete_missing: bool = True,
     max_wait_s: float | None = None,
+    sync_metadata: bool = False,
+    preserve_acl: bool = True,
+    meta_ctx: dict | None = None,
 ) -> dict:
     """等到连续 ``quiet_s`` 秒没有新的写事件，期间按清单把变化同步过去。
 
@@ -761,18 +1079,27 @@ def _settle(
     if watcher is None or not watcher.started:
         return {"synced": 0, "quiet": True}
     synced = 0
+    synced_rels: set[str] = set()
+    synced_info: dict[str, set[str]] = {"files": set(), "new_dirs": set(), "touched_dirs": set()}
     # 进来之前就记下的变化（复制完之后、走到这里之前发生的）也要补：
     # 切换后的收尾只跑这一次，漏掉就没人再补了。
     rels = watcher.take()
     if rels:
+        synced_rels.update(rels)
         synced += _sync_changes(
-            src, dst, rels, cancel=cancel, delete_missing=delete_missing
+            src,
+            dst,
+            rels,
+            cancel=cancel,
+            delete_missing=delete_missing,
+            synced_info=synced_info,
         )
         if progress:
             progress(dict({"stage": "settle", "synced": synced}))
     last = watcher.event_count()
     idle_from = time.monotonic()
     deadline = None if not max_wait_s else time.monotonic() + max(0.0, max_wait_s)
+    quiet = True
     while True:
         if cancel and cancel():
             raise MigrateError("cancelled")
@@ -783,16 +1110,39 @@ def _settle(
             idle_from = time.monotonic()
             rels = watcher.take()
             if rels:
+                synced_rels.update(rels)
                 synced += _sync_changes(
-                    src, dst, rels, cancel=cancel, delete_missing=delete_missing
+                    src,
+                    dst,
+                    rels,
+                    cancel=cancel,
+                    delete_missing=delete_missing,
+                    synced_info=synced_info,
                 )
             if progress:
                 progress(dict({"stage": "settle", "synced": synced}))
             continue
         if time.monotonic() - idle_from >= quiet_s:
-            return {"synced": synced, "quiet": True}
+            quiet = True
+            break
         if deadline is not None and time.monotonic() >= deadline:
-            return {"synced": synced, "quiet": False}
+            quiet = False
+            break
+    acl_failed = 0
+    if sync_metadata and synced_rels:
+        try:
+            meta_res = migrate_acl.sync_changed_entries_metadata(
+                src,
+                dst,
+                synced_rels,
+                include_security=preserve_acl,
+                synced_info=synced_info,
+                meta_ctx=meta_ctx,
+            )
+            acl_failed = int((meta_res or {}).get("acl_failed") or 0)
+        except Exception:  # noqa: BLE001 - 收尾元数据补齐失败不阻断已完成切换
+            pass
+    return {"synced": synced, "quiet": quiet, "acl_failed": acl_failed}
 
 
 def _converge(
@@ -1113,6 +1463,7 @@ def migrate_directory(
         if progress:
             progress(dict({"stage": stage}, **kw))
 
+    entry_id = ""
     watcher = ChangeWatcher()
     watch_ok = watcher.start(src)
     settle = {"synced": 0, "quiet": True}
@@ -1170,6 +1521,15 @@ def migrate_directory(
                 "verify" + ("".join(":" + m for m in ver.get("mismatch") or [])[:200])
             )
 
+        meta_ctx = migrate_acl.sync_tree_metadata(
+            src,
+            dst,
+            cancel=cancel,
+            workers=_copy_workers(dst, src),
+            include_security=opt["preserve_acl"],
+            defer_restrictive=True,
+        )
+
         _confirm_switch(
             src,
             watcher,
@@ -1203,10 +1563,12 @@ def migrate_directory(
                 pass
             if restored:
                 migrate_journal.finish_switch(entry_id)
+                entry_id = ""
             _rmtree(dst)
             raise
 
         migrate_journal.finish_switch(entry_id)
+        entry_id = ""
 
         # 切换后收尾：切换那一瞬通过已经打开的句柄写进旧目录的内容，新位置里
         # 没有。这里只补不删，也不再受理取消：迁移已经切完了，回滚反而是错的。
@@ -1221,15 +1583,28 @@ def migrate_directory(
                 progress=progress,
                 delete_missing=False,
                 max_wait_s=_SETTLE_MAX_WAIT_S,
+                sync_metadata=True,
+                preserve_acl=opt["preserve_acl"],
+                meta_ctx=meta_ctx,
             )
         except Exception:  # noqa: BLE001 - 收尾失败不能让已完成的切换回滚
             settle = {"synced": 0, "quiet": False}
+        try:
+            migrate_acl.finalize_deferred_security(
+                meta_ctx, src_root=aside, dst_root=dst
+            )
+        except Exception:  # noqa: BLE001 - 延后限制性 ACL 收口异常不回滚已完成切换
+            pass
+        _log_acl_warnings("migrate", dst, meta_ctx)
     except MigrateError as exc:
-        # 迁移失败（含取消/校验不过）：清掉复制产物；若已让位则改回原名
+        # 迁移失败（含取消/校验不过）：清掉复制产物；若已让位则改回原名并清理切换日志
         _rmtree(dst)
         try:
             if os.path.exists(aside) and not os.path.exists(src):
                 os.rename(aside, src)
+                if entry_id:
+                    migrate_journal.finish_switch(entry_id)
+                    entry_id = ""
         except OSError:
             pass
         if str(exc.message) == "blocked":
@@ -1252,6 +1627,9 @@ def migrate_directory(
         try:
             if os.path.exists(aside) and not os.path.exists(src):
                 os.rename(aside, src)
+                if entry_id:
+                    migrate_journal.finish_switch(entry_id)
+                    entry_id = ""
         except OSError:
             pass
         raise MigrateError(f"fail:{exc}") from exc
@@ -1415,6 +1793,15 @@ def remigrate_link(
             cancel=cancel,
         )
 
+        meta_ctx = migrate_acl.sync_tree_metadata(
+            old_target,
+            dst,
+            cancel=cancel,
+            workers=_copy_workers(dst, old_target),
+            include_security=opt["preserve_acl"],
+            defer_restrictive=True,
+        )
+
         _confirm_switch(
             old_target,
             watcher,
@@ -1426,20 +1813,26 @@ def remigrate_link(
 
         verify_at = time.time()
         _emit("switch", current="")
+        entry_id = migrate_journal.begin_switch(
+            link_path, old_target, dst, kind="remigrate"
+        )
         try:
             os.rmdir(link_path)
         except OSError as exc:
+            migrate_journal.finish_switch(entry_id)
             _rmtree(dst)
             raise MigrateError(f"unlink:{exc}") from exc
         try:
             _create_junction(dst, link_path)
         except Exception:  # noqa: BLE001 - 建链失败要把原路径指回旧目标
-            # 旧目标里的数据还没动过，先把原路径指回去；指不回去时原路径就真的
-            # 不在了，得让用户拿到 linklost，而不是一条看不出所以然的失败。
-            if not _restore_link_to(old_target, link_path):
-                raise MigrateError(f"linklost:{link_path}") from None
+            # 旧目标里的数据还没动过，先把原路径指回去；指不回去时保留日志供下次启动恢复
+            if _restore_link_to(old_target, link_path):
+                migrate_journal.finish_switch(entry_id)
+                _rmtree(dst)
+                raise
             _rmtree(dst)
-            raise
+            raise MigrateError(f"linklost:{link_path}") from None
+        migrate_journal.finish_switch(entry_id)
 
         # 切换后收尾：切换那一瞬通过已经打开的句柄写进旧目标的内容，新位置里
         # 没有。只补不删，也不再受理取消：迁移已经切完了，回滚反而是错的。
@@ -1454,9 +1847,19 @@ def remigrate_link(
                 progress=progress,
                 delete_missing=False,
                 max_wait_s=_SETTLE_MAX_WAIT_S,
+                sync_metadata=True,
+                preserve_acl=opt["preserve_acl"],
+                meta_ctx=meta_ctx,
             )
         except Exception:  # noqa: BLE001 - 收尾失败不能让已完成的切换回滚
             settle = {"synced": 0, "quiet": False}
+        try:
+            migrate_acl.finalize_deferred_security(
+                meta_ctx, src_root=old_target, dst_root=dst
+            )
+        except Exception:  # noqa: BLE001 - 延后限制性 ACL 收口异常不回滚已完成切换
+            pass
+        _log_acl_warnings("remigrate", dst, meta_ctx)
     except MigrateError as exc:
         _rmtree(dst)
         if str(exc.message) == "blocked":
@@ -1565,23 +1968,22 @@ def restore_link(
     *,
     progress: Callable[[dict], None] | None = None,
     cancel: Callable[[], bool] | None = None,
+    ask: Callable[[str, dict], str] | None = None,
     permanent: bool = False,
     verify_out: dict | None = None,
+    options: dict | None = None,
 ) -> dict:
-    """还原：存放位置的内容复制回访问路径 → 删链接 → 备份移入回收站。
+    """还原：存放位置的内容复制回访问路径 → 删链接 → 切换收尾 → 备份移入回收站。
 
     ``verify_out``：传入一个字典时写入这次校验采用的比对方式（``full``），
     供调用方记入迁移历史；不传则不收集。
 
-    先把存放位置的内容复制到访问路径的父目录下的临时目录并校验，再删 junction、同卷
-    改名，失败可回滚（重新建 junction）。成功后数据已完整回到访问路径，
-    所以把备份与存放位置上的数据一并移出原位，不留重复副本；``permanent=True`` 时备份
-    彻底删除（不进回收站），目标仍进回收站。``progress`` 接收
-    ``{stage, done, total, bytes_done, bytes_total, current}``。返回
-    ``{ok, link, target, recycled_backup, backup_permanent, recycled_target}``；
-    ``recycled_backup`` 只表示备份已从原位置移走，去向看 ``backup_permanent``。
+    全程挂载目录变更监控并在切回原路径后执行 ``_settle`` 补齐拷贝/切换窗口期通过原链接
+    写进目标的在途数据；删链到改名的临界窗口写入切换事务日志，异常回滚失败时保留临时目录
+    与恢复日志而不再静默吞错。仅在收尾确认静默且未溢出时才将 ``target`` 移入回收站。
     """
     cancel = cancel or (lambda: False)
+    opt = _migrate_options(options)
     rec = get_link_record(link or "")
     if not rec:
         raise MigrateError("unknown_link")
@@ -1601,31 +2003,121 @@ def restore_link(
     temp = _unique_path(
         os.path.join(parent, ".restore-" + os.path.basename(link.rstrip("\\/")))
     )
+    watcher = ChangeWatcher()
+    watch_ok = False
+    keep_temp_for_recovery = False
+    settle: dict = {"synced": 0, "quiet": True}
     try:
-        copied = _copy_tree(target, temp, progress=progress, cancel=cancel)
+        watch_ok = watcher.start(target)
+        if not watch_ok:
+            _refuse_no_watch(ask=ask, cancel=cancel)
+        if opt["check_locks"]:
+            _precheck_locks(target, ask=ask, cancel=cancel)
+        copied = _copy_tree(
+            target,
+            temp,
+            progress=progress,
+            cancel=cancel,
+            changed=(watcher.has_events if opt["write_policy"] == "abort" else None),
+        )
         _emit("verify", current="")
-        ver = _verify(target, temp, cancel=cancel, handled=copied)
+        ver = _converge(
+            target,
+            temp,
+            watcher,
+            opts=opt,
+            cancel=cancel,
+            progress=progress,
+            ask=ask,
+            handled=copied,
+        )
         if not ver.get("ok"):
             _rmtree(temp)
             raise MigrateError("verify")
         _record_verify(verify_out, "full")
-        os.rmdir(link)
+        restore_meta = migrate_acl.sync_tree_metadata(
+            target,
+            temp,
+            cancel=cancel,
+            workers=_copy_workers(temp, target),
+            include_security=opt["preserve_acl"],
+            defer_restrictive=True,
+        )
+        _confirm_switch(
+            target,
+            watcher,
+            settle_s=opt["settle_seconds"],
+            cancel=cancel,
+            ask=ask,
+            watch_failed=not watch_ok,
+        )
+        entry_id = migrate_journal.begin_switch(link, temp, target, kind="restore")
+        try:
+            os.rmdir(link)
+        except OSError as exc:
+            migrate_journal.finish_switch(entry_id)
+            raise MigrateError(f"unlink:{exc}") from exc
         _emit("restore", current="")
         try:
             os.rename(temp, link)
         except OSError:
+            # 改名失败时必须优先恢复原访问路径，绝不先删掉 temp 或静默吞掉建链失败
+            if _restore_link_to(target, link):
+                migrate_journal.finish_switch(entry_id)
+                _rmtree(temp)
+                raise
+            keep_temp_for_recovery = True
+            raise MigrateError(f"linklost:{link}") from None
+        migrate_journal.finish_switch(entry_id)
+
+        # 切换后收尾：补齐拷贝/删链瞬时仍经原句柄写进 target 的在途修改
+        _emit("settle", current="")
+        try:
+            settle = _settle(
+                target,
+                link,
+                watcher,
+                quiet_s=opt["quiet_seconds"],
+                cancel=lambda: False,
+                progress=progress,
+                delete_missing=False,
+                max_wait_s=_SETTLE_MAX_WAIT_S,
+                sync_metadata=True,
+                preserve_acl=opt["preserve_acl"],
+                meta_ctx=restore_meta,
+            )
+        except Exception:  # noqa: BLE001 - 收尾异常不能回滚已完成的还原切换
+            settle = {"synced": 0, "quiet": False}
+        try:
+            migrate_acl.finalize_deferred_security(
+                restore_meta, src_root=target, dst_root=link
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        _log_acl_warnings("restore", link, restore_meta)
+    except MigrateError as exc:
+        if not keep_temp_for_recovery:
             _rmtree(temp)
-            try:
-                _create_junction(target, link)
-            except MigrateError:
-                pass
-            raise
-    except MigrateError:
-        _rmtree(temp)
+        if str(exc.message) == "blocked":
+            if ask is not None:
+                rels, total = _changed_files(target, watcher)
+                ask(
+                    "blocked",
+                    {
+                        "root": target,
+                        "files": rels,
+                        "filesTotal": total,
+                        "procs": _changed_procs(target, rels),
+                    },
+                )
+            raise MigrateError(_blocked_code(target, watcher)) from None
         raise
     except Exception as exc:  # noqa: BLE001
-        _rmtree(temp)
+        if not keep_temp_for_recovery:
+            _rmtree(temp)
         raise MigrateError(f"restore:{exc}") from exc
+    finally:
+        watcher.stop()
 
     remove_link_record(link)
     recycled_backup = ""
@@ -1637,10 +2129,16 @@ def restore_link(
             recycled_backup = backup
         except fs_delete.DeleteError:
             pass
-    # 目标已完整复制回原路径并校验通过，数据不再需要；也把它移入回收站，
-    # 避免还原后目标残留一份完整副本（否则 2GB 级目录会永远留一份重复）。
+    # 仅在收尾确认静默且监控未溢出时才将 target 移入回收站，否则保留 target 避免丢数据
+    can_clean_target = (
+        bool(settle.get("quiet"))
+        and not watcher.overflowed
+        and bool(target)
+        and os.path.isdir(target)
+        and not _is_reparse(target)
+    )
     recycled_target = ""
-    if target and os.path.isdir(target) and not _is_reparse(target):
+    if can_clean_target:
         try:
             fs_delete.delete_guarded(
                 target, permanent=False, channel=fs_delete.CHANNEL_MIGRATE
@@ -1654,6 +2152,8 @@ def restore_link(
         "target": target,
         "links": len(copied.get("links") or []),
         "skipped": len(copied.get("skipped") or []),
+        "settled": bool(settle.get("quiet")),
+        "settled_files": int(settle.get("synced") or 0),
         "recycled_backup": recycled_backup,
         "backup_permanent": bool(permanent and recycled_backup),
         "recycled_target": recycled_target,

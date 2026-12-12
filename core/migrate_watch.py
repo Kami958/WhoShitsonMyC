@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+from collections.abc import Callable
 from ctypes import wintypes
 
 # ---- Win32 常量 ----------------------------------------------------------
@@ -42,6 +43,13 @@ _NOTIFY_FILTER = (
     | _NOTIFY_LAST_WRITE
     | _NOTIFY_CREATION
 )
+
+# ``FILE_NOTIFY_INFORMATION.Action`` 动作常量（供目录监控复用）
+FILE_ACTION_ADDED = 1
+FILE_ACTION_REMOVED = 2
+FILE_ACTION_MODIFIED = 3
+FILE_ACTION_RENAMED_OLD_NAME = 4
+FILE_ACTION_RENAMED_NEW_NAME = 5
 
 # ``FILE_NOTIFY_INFORMATION`` 的三个 DWORD 头，文件名跟在后面。
 _INFO_HEADER = 12
@@ -141,8 +149,20 @@ class ChangeWatcher:
     「不跳过全树对比、切换前一定找人确认」，而不是假装监控可用。
     """
 
-    def __init__(self, *, max_paths: int = _MAX_PATHS) -> None:
+    def __init__(
+        self,
+        *,
+        max_paths: int = _MAX_PATHS,
+        buffer_bytes: int = _BUFFER_BYTES,
+        on_events: Callable[[list[tuple[int, str]]], None] | None = None,
+        on_overflow: Callable[[], None] | None = None,
+        on_exit: Callable[[], None] | None = None,
+    ) -> None:
         self._max_paths = max(1, int(max_paths))
+        self._buffer_bytes = max(4096, int(buffer_bytes or _BUFFER_BYTES))
+        self._on_events = on_events
+        self._on_overflow = on_overflow
+        self._on_exit = on_exit
         self._lock = threading.Lock()
         self._paths: set[str] = set()
         self._events = 0
@@ -196,19 +216,25 @@ class ChangeWatcher:
         if not self._started:
             return
         self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=3.0)
         k32 = getattr(self, "_k32", None)
-        if k32 is not None:
-            if self._handle:
-                try:
-                    k32.CancelIoEx(self._handle, None)
-                except (OSError, AttributeError):
-                    pass
-                k32.CloseHandle(self._handle)
-            if self._event_handle:
-                k32.CloseHandle(self._event_handle)
+        handle = self._handle
+        event_handle = self._event_handle
+        if k32 is not None and handle:
+            # 立刻取消挂起 I/O，唤醒等待线程，避免每个目录空等 _POLL_MS（1 秒）
+            try:
+                k32.CancelIoEx(handle, None)
+            except (OSError, AttributeError):
+                pass
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        thread_alive = bool(thread is not None and thread.is_alive())
+        # 仅确认后台线程已退出后再关闭句柄，防止回调繁忙超时引发句柄误用/竞态
+        if k32 is not None and not thread_alive:
+            if handle:
+                k32.CloseHandle(handle)
+            if event_handle:
+                k32.CloseHandle(event_handle)
         self._handle = None
         self._event_handle = None
         self._thread = None
@@ -253,20 +279,33 @@ class ChangeWatcher:
         """内核说变化太多、没给名字：置标志，让调用方退回全树对比。"""
         with self._lock:
             self._overflow = True
+        cb = self._on_overflow
+        if callable(cb):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _consume(self, buf, size: int) -> None:
-        """把一批 ``FILE_NOTIFY_INFORMATION`` 解析成相对路径。"""
+        """把一批 ``FILE_NOTIFY_INFORMATION`` 解析成动作与相对路径。"""
+        max_size = min(int(size), len(buf))
         base = ctypes.addressof(buf)
         offset = 0
         names: list[str] = []
-        while offset + _INFO_HEADER <= size:
+        events: list[tuple[int, str]] = []
+        while offset + _INFO_HEADER <= max_size:
             info = _FILE_NOTIFY_INFORMATION.from_buffer(buf, offset)
-            count = int(info.FileNameLength) // ctypes.sizeof(ctypes.c_wchar)
+            action = int(info.Action)
+            name_bytes = int(info.FileNameLength)
+            avail_bytes = max(0, max_size - (offset + _INFO_HEADER))
+            count = min(name_bytes, avail_bytes) // ctypes.sizeof(ctypes.c_wchar)
             if count > 0:
                 raw = ctypes.wstring_at(base + offset + _INFO_HEADER, count)
-                names.append(raw.replace("/", os.sep))
+                rel = raw.replace("/", os.sep)
+                names.append(rel)
+                events.append((action, rel))
             step = int(info.NextEntryOffset)
-            if step <= 0:
+            if step <= 0 or offset + step > max_size:
                 break
             offset += step
         if not names:
@@ -276,13 +315,20 @@ class ChangeWatcher:
             room = self._max_paths - len(self._paths)
             if room > 0:
                 self._paths.update(names[:room])
+        cb = self._on_events
+        if callable(cb) and events:
+            try:
+                cb(events)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _run(self) -> None:
         """监控线程：发起一次异步读，等它完成，处理，再发起下一次。"""
         k32 = self._k32
         handle = self._handle
         event = self._event_handle
-        buf = ctypes.create_string_buffer(_BUFFER_BYTES)
+        buf_size = self._buffer_bytes
+        buf = ctypes.create_string_buffer(buf_size)
         overlapped = _OVERLAPPED()
         overlapped.hEvent = event
         returned = wintypes.DWORD(0)
@@ -292,7 +338,7 @@ class ChangeWatcher:
                 ok = k32.ReadDirectoryChangesW(
                     handle,
                     buf,
-                    _BUFFER_BYTES,
+                    buf_size,
                     True,
                     _NOTIFY_FILTER,
                     ctypes.byref(returned),
@@ -344,3 +390,11 @@ class ChangeWatcher:
         except (OSError, AttributeError, ValueError):
             # 监控线程出错不往上抛：迁移照走，调用方看 overflowed / started 决定降级
             self._mark_overflow()
+        finally:
+            if not self._stop.is_set():
+                cb_exit = self._on_exit
+                if callable(cb_exit):
+                    try:
+                        cb_exit()
+                    except Exception:  # noqa: BLE001
+                        pass

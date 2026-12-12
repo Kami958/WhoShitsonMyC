@@ -39,17 +39,16 @@ def test_mft_procs_survives_reload(tmp_path):
 
 
 def test_begin_parse_pool_honours_given_procs(monkeypatch):
-    """显式给出的进程数要照办，不能被按记录数推算出来的值顶掉。"""
+    """显式给出的解析线程数要照办，不能被按记录数推算出来的值顶掉。"""
     from core.mft import worker
 
     seen = {}
 
     class _FakePool:
-        def __init__(self, processes):
-            seen["n"] = processes
+        def __init__(self, workers):
+            seen["n"] = workers
 
-    monkeypatch.setattr(worker, "Pool", _FakePool)
-    monkeypatch.setattr(worker, "_warmup_pool", lambda pool: None)
+    monkeypatch.setattr(worker, "ThreadParsePool", _FakePool)
     monkeypatch.delenv("WSMC_MFT_WORKERS", raising=False)
     monkeypatch.delenv("WSMC_MFT_PROCS", raising=False)
 
@@ -60,7 +59,7 @@ def test_begin_parse_pool_honours_given_procs(monkeypatch):
 
 
 def test_begin_parse_pool_falls_back_to_serial(monkeypatch):
-    """算出 1 个进程时不起池，交给调用方走串行。"""
+    """算出 1 个解析线程时不起池，交给调用方走串行。"""
     from core.mft import worker
 
     pool, procs = worker.begin_parse_pool(1_300_000, procs=1)
@@ -69,17 +68,16 @@ def test_begin_parse_pool_falls_back_to_serial(monkeypatch):
 
 
 def test_begin_parse_pool_clamps_to_upper_limit(monkeypatch):
-    """超过上限的进程数要收口，不能照单全收。"""
+    """超过上限的解析线程数要收口，不能照单全收。"""
     from core.mft import worker
 
     seen = {}
 
     class _FakePool:
-        def __init__(self, processes):
-            seen["n"] = processes
+        def __init__(self, workers):
+            seen["n"] = workers
 
-    monkeypatch.setattr(worker, "Pool", _FakePool)
-    monkeypatch.setattr(worker, "_warmup_pool", lambda pool: None)
+    monkeypatch.setattr(worker, "ThreadParsePool", _FakePool)
 
     _, procs = worker.begin_parse_pool(1_300_000, procs=999)
     assert procs == worker._MAX_PROCS

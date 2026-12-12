@@ -139,6 +139,7 @@ def test_startup_reaches_window_creation(monkeypatch, tmp_path):
     entry = _load_entry()
     monkeypatch.setenv("TEMP", str(tmp_path))
     monkeypatch.setenv("TMP", str(tmp_path))
+    monkeypatch.setenv("WSMC_RUNTIME_FILE", str(tmp_path / "rt.json"))
     monkeypatch.setattr(entry, "sweep_stale_webview_storage", lambda: 0)
     fake_webview = _FakeWebview()
     swept: list[int] = []
@@ -229,12 +230,13 @@ def test_single_instance_warning_text_and_icon(monkeypatch):
     assert "请先关闭已有窗口" in zh_msg
 
 
-def test_startup_failure_warns_and_cleans_up(monkeypatch):
+def test_startup_failure_warns_and_cleans_up(monkeypatch, tmp_path):
     """窗口起不来时弹可读提示、吞掉原始异常，并照常收尾清理。"""
     from app import webview2
     from core import store
 
     entry = _load_entry()
+    monkeypatch.setenv("WSMC_RUNTIME_FILE", str(tmp_path / "rt_fail.json"))
     fake_webview = _FailingWebview()
     warned: list[int] = []
     _FakeApi.instances = []
@@ -263,6 +265,7 @@ def test_start_downgrades_parameters_and_keeps_storage(monkeypatch, tmp_path):
     entry = _load_entry()
     monkeypatch.setenv("TEMP", str(tmp_path))
     monkeypatch.setenv("TMP", str(tmp_path))
+    monkeypatch.setenv("WSMC_RUNTIME_FILE", str(tmp_path / "rt.json"))
     monkeypatch.setattr(entry, "sweep_stale_webview_storage", lambda: 0)
     fake_webview = _StrictWebview()
     _FakeApi.instances = []
@@ -277,12 +280,11 @@ def test_start_downgrades_parameters_and_keeps_storage(monkeypatch, tmp_path):
     entry.main()
 
     assert len(fake_webview.started) == 1, "降级后应当仍然进入消息循环"
-    # 第三档只留下界面服务端口：这是本程序自己挑的端口，真实后端接受它
-    assert set(fake_webview.started[0]) <= {"http_port"}
+    # 静态页已交由唯一后端托管，不再向 pywebview 传 http_port；第三档无多余参数
+    assert not fake_webview.started[0]
     first, second = fake_webview.calls[0], fake_webview.calls[1]
     assert first["private_mode"] is True and "storage_path" in first
-    # 端口要在第一档就传进去，否则依赖库会自己挑一个、程序无法监控
-    assert "http_port" in first and "http_port" in second
+    assert "http_port" not in first and "http_port" not in second
     # 去掉 icon/debug 的这一档仍要带 WebView2 数据目录
     assert second["private_mode"] is True and "storage_path" in second
     assert "icon" not in second and "debug" not in second

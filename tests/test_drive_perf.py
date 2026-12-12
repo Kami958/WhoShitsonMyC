@@ -125,3 +125,81 @@ def test_save_then_reload_keeps_both_kinds(tmp_path, monkeypatch):
     disk = store.get_perf_test("Z")
     assert round(float(disk["procs"]["single_parse_s"]), 1) == 22.0
     assert len(disk["threads"]["points"]) == 2
+
+
+def test_split_mft_memory_model_realistic_scaling():
+    """共享基数 + 每线程增量模型：实测总内存约 400 MB 时 16 线程预计值应贴近实测而非翻倍到 1600+ MB。"""
+    from core.perf_probe import split_mft_memory_model
+
+    assert split_mft_memory_model(0.0, 4) == (0.0, 0.0)
+    base_mb, per_mb = split_mft_memory_model(400.0, 4)
+    assert abs((base_mb + 4 * per_mb) - 400.0) < 0.2
+    est_16 = base_mb + 16 * per_mb
+    assert 400.0 <= est_16 <= 520.0
+
+
+def test_can_read_mft_volume_ignores_use_mft_toggle(monkeypatch):
+    """性能测试探测 MFT 卷能力时不受 use_mft 开关关闭影响，而扫描侧 is_mft_eligible 仍遵守开关。"""
+    from core.mft import scan as mft_scan
+
+    monkeypatch.setattr(mft_scan, "_is_admin", lambda: True)
+    monkeypatch.setattr(mft_scan, "is_ntfs_volume", lambda _root: True)
+    monkeypatch.delenv("WSMC_DISABLE_MFT", raising=False)
+    monkeypatch.delenv("WSMC_USE_MFT", raising=False)
+    monkeypatch.setattr(store, "get_use_mft", lambda: False)
+
+    assert mft_scan.can_read_mft_volume("C:\\") is True
+    assert mft_scan.is_mft_eligible("C:\\") is False
+
+
+def test_frontend_perf_mem_requires_new_base_model():
+    """前端仅按新模型 (base_mem_mb + n * per_proc_mb) 计算内存；缺少 base_mem_mb 的旧数据返回 null。"""
+    import json
+    import pathlib
+    import subprocess
+
+    js_path = pathlib.Path(__file__).resolve().parent.parent / "web" / "js" / "settings.js"
+    src = js_path.read_text(encoding="utf-8")
+    start = src.index("function _perfMemModel(")
+    end = src.index("// 解析线程数推荐值：")
+    snippet = src[start:end]
+    script = (
+        snippet
+        + "\nconst legacy = { per_proc_mb: 154.7 };\n"
+        + "const fresh = { base_mem_mb: 376, per_proc_mb: 6 };\n"
+        + "console.log(JSON.stringify({ legacy: _perfMemAt(12, legacy), m1: _perfMemAt(1, fresh), m12: _perfMemAt(12, fresh) }));\n"
+    )
+    res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout.strip())
+    assert out["legacy"] is None
+    assert out["m1"] == 382
+    assert out["m12"] == 448
+
+
+def test_perf_suggestion_balances_time_gain_with_memory(monkeypatch):
+    """推荐点采用边际时间收益与内存成本平衡：前后端对齐且不卡在慢速档位。"""
+    import json
+    import pathlib
+    import subprocess
+    from core import perf_probe
+
+    monkeypatch.setattr(perf_probe, "_MAX_PROCS", 12)
+    # D(2.86s) -> 2, E(6.20s) -> 4, C(18.93s) -> 6, F(38.52s) -> 9
+    assert perf_probe.compute_mft_proc_suggestion(1.09, 2.86, 1, per_thread_mb=6.0)[2] == 2
+    assert perf_probe.compute_mft_proc_suggestion(3.27, 6.20, 1, per_thread_mb=6.0)[2] == 4
+    assert perf_probe.compute_mft_proc_suggestion(10.45, 18.93, 1, per_thread_mb=6.0)[2] == 6
+    assert perf_probe.compute_mft_proc_suggestion(2.29, 38.52, 1, per_thread_mb=6.0)[2] == 9
+
+    js_path = pathlib.Path(__file__).resolve().parent.parent / "web" / "js" / "settings.js"
+    src = js_path.read_text(encoding="utf-8")
+    start = src.index("function _perfMemModel(")
+    end = src.index("// 目录遍历模式：")
+    snippet = src[start:end]
+    script = (
+        "const MFT_PROCS_MAX = 12;\n"
+        + snippet
+        + "\nconst cases = [2.86, 6.20, 18.93, 38.52].map(s => _perfBestPoint({single_parse_s: s, base_mem_mb: 300, per_proc_mb: 6}));\n"
+        + "console.log(JSON.stringify(cases));\n"
+    )
+    res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert json.loads(res.stdout.strip()) == [2, 4, 6, 9]

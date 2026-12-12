@@ -30,10 +30,18 @@ from .models import (
     SNAPSHOT_FORMAT_VERSION,
     Entry,
     SnapshotMeta,
+    parse_schedule_run_id,
 )
 
 # 每积累这么多条 entry 就 flush 一次到数据库，兼顾写入速度与内存占用。
-_BATCH_SIZE = 10_000
+_BATCH_SIZE = 20_000
+
+_INSERT_ENTRY_SQL = (
+    "INSERT INTO entries"
+    " (id, parent_id, name, size, is_dir, mtime, reparse_tag,"
+    " link_target, actual_size)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
 
 # 各版本 entries 表的 SELECT 列清单。v4 起含 reparse_tag，v5 起含 link_target。
 # 解析器按快照 format_version 分派：读旧快照不带新列，读出的新字段补默认值。
@@ -197,8 +205,10 @@ class SnapshotWriter:
         self._create_schema()
 
     def _configure_for_fast_write(self) -> None:
-        """设置加速写入的 PRAGMA。"""
+        """设置加速写入的 PRAGMA（16KB 大页 + 64MB 缓存，须在建表前生效）。"""
         cur = self._conn.cursor()
+        cur.execute("PRAGMA page_size = 16384")
+        cur.execute("PRAGMA cache_size = -65536")
         cur.execute("PRAGMA synchronous = OFF")
         # OFF 比 MEMORY 少一点日志开销；快照可重建，不必掉电安全
         cur.execute("PRAGMA journal_mode = OFF")
@@ -235,26 +245,41 @@ class SnapshotWriter:
             self._flush()
 
     def add_rows(self, rows: list[EntryRow] | tuple[EntryRow, ...]) -> None:
-        """批量缓冲多行（扫描热路径：按目录一批文件）。
+        """批量缓冲多行（扫描热路径：按目录或按批提交）。
 
-        一次 ``extend`` 可能远超 ``_BATCH_SIZE``，超批时按块 ``executemany``，
-        避免缓冲区无限涨。
+        当内部缓冲为空且传入刚好满批或超批时，直接交给 ``executemany``，
+        免去整批搬移与列表头部删除开销。
         """
         if not rows:
             return
         buf = self._buffer
+        n_rows = len(rows)
+        if not buf and n_rows >= _BATCH_SIZE:
+            if n_rows == _BATCH_SIZE:
+                self._conn.executemany(_INSERT_ENTRY_SQL, rows)
+                return
+            pos = 0
+            while pos + _BATCH_SIZE <= n_rows:
+                self._conn.executemany(
+                    _INSERT_ENTRY_SQL, rows[pos : pos + _BATCH_SIZE]
+                )
+                pos += _BATCH_SIZE
+            if pos < n_rows:
+                buf.extend(rows[pos:])
+            return
         buf.extend(rows)
         if len(buf) >= _BATCH_SIZE:
-            while len(self._buffer) >= _BATCH_SIZE:
-                chunk = self._buffer[:_BATCH_SIZE]
-                del self._buffer[:_BATCH_SIZE]
+            n_buf = len(buf)
+            pos = 0
+            while pos + _BATCH_SIZE <= n_buf:
                 self._conn.executemany(
-                    "INSERT INTO entries"
-                    " (id, parent_id, name, size, is_dir, mtime, reparse_tag,"
-                    " link_target, actual_size)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    chunk,
+                    _INSERT_ENTRY_SQL, buf[pos : pos + _BATCH_SIZE]
                 )
+                pos += _BATCH_SIZE
+            if pos == n_buf:
+                buf.clear()
+            else:
+                self._buffer = buf[pos:]
 
     def add(self, entry: Entry) -> None:
         """缓冲一条 :class:`Entry`（测试 / MFT 等兼容路径）。"""
@@ -270,13 +295,7 @@ class SnapshotWriter:
         """把缓冲区批量写入数据库。"""
         if not self._buffer:
             return
-        self._conn.executemany(
-            "INSERT INTO entries"
-            " (id, parent_id, name, size, is_dir, mtime, reparse_tag,"
-            " link_target, actual_size)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            self._buffer,
-        )
+        self._conn.executemany(_INSERT_ENTRY_SQL, self._buffer)
         self._buffer.clear()
 
     def finalize(self, meta: SnapshotMeta) -> None:
@@ -310,6 +329,12 @@ class SnapshotWriter:
             "actual_size_total": str(meta.actual_size_total),
             "actual_size_recorded": "1" if meta.actual_size_recorded else "0",
             "actual_size_unrecorded": str(meta.actual_size_unrecorded),
+            "trigger_kind": (meta.trigger_kind or "").strip(),
+            "schedule_run_id": (
+                str(parse_schedule_run_id(meta.schedule_run_id))
+                if parse_schedule_run_id(meta.schedule_run_id) is not None
+                else ""
+            ),
         }
         self._conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
@@ -421,6 +446,8 @@ def read_meta(db_path: str) -> SnapshotMeta:
             actual_size_total=int(rows.get("actual_size_total", "0")),
             actual_size_recorded=rows.get("actual_size_recorded", "0") == "1",
             actual_size_unrecorded=int(rows.get("actual_size_unrecorded", "0")),
+            trigger_kind=(rows.get("trigger_kind") or "").strip(),
+            schedule_run_id=parse_schedule_run_id(rows.get("schedule_run_id")),
         )
     finally:
         conn.close()

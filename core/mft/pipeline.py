@@ -15,16 +15,18 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from multiprocessing import shared_memory
 
-from .chunked import DEFAULT_SLOT_BYTES, ChunkedMftReader
+from .chunked import DEFAULT_SLOT_BYTES, DEFAULT_SLOT_COUNT, ChunkedMftReader
 from .pack import CompactNames
 from .parallel import (
     CompactMftTable,
+    InProcBuffer,
     StreamingCompactCollector,
+    ThreadParsePool,
     begin_parse_pool,
     choose_mft_procs,
     close_parse_pool,
@@ -36,7 +38,8 @@ from .volume import (
     MftIoError,
     _plan_read_jobs,
     fill_mft_buffer,
-    resolve_mft_layout,
+    filter_jobs_by_bitmap,
+    resolve_mft_layout_with_bitmap,
 )
 
 ProgressBytes = Callable[[int, int], None]  # (done, total)
@@ -53,6 +56,7 @@ class MftParseResult:
     n_records: int
     workers: int
     shm_size: int
+    read_s: float = 0.0
 
 
 def read_and_parse_mft(
@@ -80,8 +84,8 @@ def read_and_parse_mft(
     span_start = getattr(timer, "span_start", None)
     span_end = getattr(timer, "span_end", None)
 
-    parse_pool = None
-    shm: shared_memory.SharedMemory | None = None
+    parse_pool: ThreadParsePool | None = None
+    shm: InProcBuffer | None = None
     streamer: StreamingCompactCollector | None = None
     mft_workers = 1
     usable = 0
@@ -89,7 +93,7 @@ def read_and_parse_mft(
     nrec = 0
 
     try:
-        runs, usable, rec_size = resolve_mft_layout(handle, boot)
+        runs, usable, rec_size, bitmap = resolve_mft_layout_with_bitmap(handle, boot)
         nrec = usable // rec_size if rec_size else 0
 
         if workers is not None:
@@ -128,19 +132,23 @@ def read_and_parse_mft(
         else:
             n_blocks = 1
 
-        # 分块只驻留两块；至少三块才有净收益，两块的表直接用整表更简单
+        # 分块多槽环形缓冲：表大到能切两块以上且有多线程时启用
         if (
             n_blocks >= 3
             and drive_letter
             and not os.environ.get("WSMC_NO_CHUNK")
         ):
-            shm = shared_memory.SharedMemory(create=True, size=slot_bytes * 2)
+            slot_count = min(DEFAULT_SLOT_COUNT, n_blocks)
+            shm_bytes = slot_bytes * slot_count
+            shm = InProcBuffer(shm_bytes)
             jobs = _plan_read_jobs(runs, boot.cluster_size)
             jobs = [
                 (bo, do, min(ln, usable - bo))
                 for bo, do, ln in jobs
                 if bo < usable and min(ln, usable - bo) > 0
             ]
+            if bitmap is not None:
+                jobs = filter_jobs_by_bitmap(jobs, bitmap, rec_size)
             reader = ChunkedMftReader(
                 shm=shm,
                 slot_bytes=slot_bytes,
@@ -155,6 +163,7 @@ def read_and_parse_mft(
                 progress=on_parse,
                 cancel=cancel,
                 timer=timer,
+                bitmap=bitmap,
             )
             table = reader.run(jobs)
             return MftParseResult(
@@ -162,11 +171,13 @@ def read_and_parse_mft(
                 rec_size=rec_size,
                 n_records=nrec,
                 workers=mft_workers,
-                shm_size=slot_bytes * 2,
+                shm_size=shm_bytes,
+                read_s=reader.read_io_seconds,
             )
 
         # 整表路径
-        shm = shared_memory.SharedMemory(create=True, size=usable)
+        shm = InProcBuffer(usable)
+        read_s = 0.0
 
         if span_start:
             span_start("mft_read")
@@ -189,6 +200,7 @@ def read_and_parse_mft(
 
             on_range = streamer.notify_range if streamer is not None else None
 
+            t_read0 = time.perf_counter()
             with memoryview(shm.buf) as shm_mv:
                 dest = shm_mv[:usable]
                 try:
@@ -207,6 +219,7 @@ def read_and_parse_mft(
                     )
                 finally:
                     dest.release()
+            read_s = max(0.0, time.perf_counter() - t_read0)
         finally:
             if span_end:
                 span_end("mft_read")
@@ -267,6 +280,7 @@ def read_and_parse_mft(
             n_records=nrec,
             workers=mft_workers,
             shm_size=usable,
+            read_s=read_s,
         )
     except Exception:
         close_parse_pool(parse_pool, terminate=True)

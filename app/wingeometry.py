@@ -5,16 +5,44 @@ from __future__ import annotations
 import os
 
 
+def _dpi_scale_if_aware() -> float:
+    """若当前线程已处于 DPI 感知态，返回主屏缩放倍数以便将物理像素归一化为逻辑像素。"""
+    if os.name != "nt":
+        return 1.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetThreadDpiAwarenessContext.argtypes = []
+        u32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        u32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+        ctx = u32.GetThreadDpiAwarenessContext()
+        awareness = int(u32.GetAwarenessFromDpiAwarenessContext(ctx))
+        if awareness <= 0:  # DPI_AWARENESS_UNAWARE
+            return 1.0
+        u32.GetDpiForSystem.argtypes = []
+        u32.GetDpiForSystem.restype = wintypes.UINT
+        dpi = int(u32.GetDpiForSystem() or 96)
+        return max(1.0, dpi / 96.0)
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
 def _centered_xy(width: int, height: int) -> tuple[int | None, int | None]:
-    """算出让窗口落在主屏正中的左上角坐标；非 Windows 返回 (None, None)。"""
+    """算出让窗口落在主屏正中的逻辑左上角坐标；非 Windows 返回 (None, None)。"""
     if os.name != "nt":
         return None, None
     try:
         import ctypes
 
-        user32 = ctypes.windll.user32
-        sw = user32.GetSystemMetrics(0)  # 主屏宽
-        sh = user32.GetSystemMetrics(1)  # 主屏高
+        scale = _dpi_scale_if_aware()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        sw = int(round(user32.GetSystemMetrics(0) / scale))  # 主屏逻辑宽
+        sh = int(round(user32.GetSystemMetrics(1) / scale))  # 主屏逻辑高
         return max(0, (sw - width) // 2), max(0, (sh - height) // 2)
     except Exception:  # noqa: BLE001
         return None, None
@@ -47,8 +75,11 @@ def _default_window_size() -> tuple[int, int]:
         try:
             import ctypes
 
-            sw = int(ctypes.windll.user32.GetSystemMetrics(0))
-            sh = int(ctypes.windll.user32.GetSystemMetrics(1))
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            u32.GetSystemMetrics.restype = ctypes.c_int
+            sw = int(u32.GetSystemMetrics(0))
+            sh = int(u32.GetSystemMetrics(1))
         except Exception:  # noqa: BLE001
             sw, sh = 1280, 800
     else:
@@ -81,33 +112,59 @@ def _primary_work_area() -> tuple[int, int, int, int] | None:
 
         # SPI_GETWORKAREA = 0x0030
         rect = RECT()
-        if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.SystemParametersInfoW.argtypes = [
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        u32.SystemParametersInfoW.restype = wintypes.BOOL
+        if not u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
             return None
+        scale = _dpi_scale_if_aware()
         return (
-            int(rect.left),
-            int(rect.top),
-            int(rect.right - rect.left),
-            int(rect.bottom - rect.top),
+            int(round(rect.left / scale)),
+            int(round(rect.top / scale)),
+            int(round((rect.right - rect.left) / scale)),
+            int(round((rect.bottom - rect.top) / scale)),
         )
     except Exception:  # noqa: BLE001
         return None
 
 
-def _window_is_maximized(win: "webview.Window") -> bool:
-    """当前窗口是否最大化（Windows / pywebview winforms）。"""
+def _window_is_maximized(win: object) -> bool:
+    """当前窗口是否最大化（优先使用 Win32 IsZoomed，零 .NET 依赖）。"""
     if win is None:
         return False
+    hwnd = 0
     try:
-        from webview.platforms import winforms as _wf  # type: ignore
-
-        instances = getattr(getattr(_wf, "BrowserView", None), "instances", None) or {}
-        form = instances.get(getattr(win, "uid", None))
-        if form is None:
-            return False
-        state = getattr(form, "WindowState", None)
-        if state is None:
-            return False
-        # System.Windows.Forms.FormWindowState.Maximized
-        return str(state).endswith("Maximized") or int(state) == 2
+        raw_hwnd = getattr(win, "hwnd", 0)
+        if raw_hwnd:
+            hwnd = int(raw_hwnd)
+        else:
+            native = getattr(win, "native", None)
+            handle = getattr(native, "Handle", None) if native is not None else None
+            if handle is not None:
+                hwnd = int(handle)
     except Exception:  # noqa: BLE001
-        return False
+        hwnd = 0
+    if hwnd > 0 and os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.IsZoomed.argtypes = [wintypes.HWND]
+            u32.IsZoomed.restype = wintypes.BOOL
+            return bool(u32.IsZoomed(wintypes.HWND(hwnd)))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        native = getattr(win, "native", None)
+        state = getattr(native, "WindowState", None) if native is not None else None
+        if state is not None:
+            return str(state).endswith("Maximized") or int(state) == 2
+    except Exception:  # noqa: BLE001
+        pass
+    return False

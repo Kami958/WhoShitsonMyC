@@ -146,6 +146,10 @@ class MigrateMixin:
                 "error": _migrate_error_message("not_enough_space"),
                 "code": "not_enough_space",
             }
+        raw_action = str(backup_action or "keep").strip().lower()
+        norm_backup_action = {"trash": "recycle", "permanent": "purge"}.get(
+            raw_action, raw_action
+        )
         # 校验与剩余空间预检都是只读操作，做完再正式占位，占位到启动之间不再有失败出口
         busy, token = self._claim_link_job("migrate")
         if busy:
@@ -157,7 +161,7 @@ class MigrateMixin:
                 args=(
                     token,
                     self._run_directory_migration,
-                    (src, dst, str(backup_action or "keep"), token),
+                    (src, dst, norm_backup_action, token),
                 ),
                 daemon=True,
             ).start()
@@ -448,6 +452,10 @@ class MigrateMixin:
                 "error": _migrate_error_message("not_enough_space"),
                 "code": "not_enough_space",
             }
+        raw_old_action = str(old_target_action or "keep").strip().lower()
+        norm_old_action = {"trash": "recycle", "permanent": "purge"}.get(
+            raw_old_action, raw_old_action
+        )
         # 校验与剩余空间预检都是只读操作，做完再正式占位，占位到启动之间不再有失败出口
         busy, token = self._claim_link_job("remigrate")
         if busy:
@@ -459,7 +467,7 @@ class MigrateMixin:
                 args=(
                     token,
                     self._run_directory_remigration,
-                    (str(pre["link"]), dst, str(old_target_action or "keep"), token),
+                    (str(pre["link"]), dst, norm_old_action, token),
                 ),
                 daemon=True,
             ).start()

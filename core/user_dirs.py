@@ -97,6 +97,9 @@ def _env_path(name: str) -> str:
 
 def _home_dir() -> str:
     """当前账户主目录；取不到绝对路径时返回空串。"""
+    override = _env_path("WSMC_HOME_DIR")
+    if override:
+        return override
     if os.name == "nt":
         home = _known_folder(_FOLDER_PROFILE) or _env_path("USERPROFILE")
     else:
@@ -114,6 +117,9 @@ def _home_dir() -> str:
 
 def _local_app_data(home: str) -> str:
     """当前账户的本地应用数据目录。"""
+    override = _env_path("WSMC_LOCAL_APPDATA")
+    if override:
+        return override
     if os.name == "nt":
         local = _known_folder(_FOLDER_LOCAL_APPDATA) or _env_path("LOCALAPPDATA")
         if not local and home:

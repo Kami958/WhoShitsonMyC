@@ -1,4 +1,4 @@
-"""settings.yaml 文件读写与分节视图（common / ui / ai 三节）。"""
+"""settings.yaml 文件读写与分节视图（common / ui 两节）。"""
 
 from __future__ import annotations
 
@@ -7,22 +7,26 @@ import os
 # 多一个本模块专用的模块名会让那条检查失败。
 import tempfile as _tempfile
 import threading
+import version as _version
 from . import wingeom
 from .store_values import (
-    _AI_DEFAULTS,
-    _as_bool,
-    _default_enabled_tools,
+    _clamp_cli_confirm_timeout,
     _delete_blacklist_to_yaml,
-    _enabled_tools_to_yaml,
-    _model_options_to_yaml,
-    _normalize_cleanup_max_depth,
     _normalize_lang,
     _normalize_log_level,
     _normalize_theme,
     _normalize_size_source,
+    _normalize_snapshot_sort,
+    _normalize_ui_anim_speed,
     _normalize_ui_hover_group_min,
+    _normalize_ui_tree_anim,
+    _normalize_ui_tree_style,
+    _normalize_ui_version,
     _pinned_snapshots_to_yaml,
     _put_raw_pair,
+    _snapshot_order_to_yaml,
+    _ui_colors_to_yaml,
+    _ui_presets_to_yaml,
     _yaml_quote,
 )
 
@@ -39,7 +43,7 @@ def _parse_settings_text(text: str) -> dict:
     """把 settings.yaml 文本解析成字典；结构无法解析时抛 ValueError。"""
     out: dict = {}
     section: str | None = None
-    for raw in text.splitlines():
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         # 仅接受空格缩进（YAML 惯例）
@@ -109,11 +113,9 @@ def _load_settings_yaml(path: str) -> dict:
 
     支持::
 
-        # 按节（common / ai 都是同级顶层节）
+        # 按节（顶层分节）
         common:
           scan_workers: 4
-        ai:
-          enabled: false
         future_tab:
           foo: bar
 
@@ -123,9 +125,9 @@ def _load_settings_yaml(path: str) -> dict:
     规则：
     - 忽略注释与空行
     - 值一律先当字符串（去引号）；类型转换在 :func:`_apply_loaded` 里做
-    - 每个顶层节整段进 ``out[节名]`` 子 dict（``common`` 与 ``ai`` 同等对待）
+    - 每个顶层节整段进 ``out[节名]`` 子 dict
     - 旧扁平键留在顶层；:func:`_apply_loaded` 会把它们当作 common 读
-    - 未知键 / 未知节都会保留
+    - 未知键 / 未知节都会保留，由上层决定是否忽略
 
     失败或文件不存在返回空 dict。
     """
@@ -142,14 +144,12 @@ def _write_settings_yaml(path: str, data: dict) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     snap = data.get("snapshot_dir") or ""
-    ai = data.get("ai") if isinstance(data.get("ai"), dict) else {}
-    base_url = (ai.get("base_url") or _AI_DEFAULTS["base_url"]).strip() or _AI_DEFAULTS[
-        "base_url"
-    ]
+    wsmc_ver = _version.normalize_version(data.get("wsmc_version")) or _version.__version__
     lines = [
         "# WhoShitsOnMyC settings — auto-written when settings change",
-        "# Sections map to settings tabs (common = 通用, ui = 界面, ai = AI).",
+        "# Sections map to settings tabs (common = 通用, ui = 界面).",
         "# Missing keys use built-in defaults on load.",
+        f"wsmc_version: {_yaml_quote(wsmc_ver)}",
         "common:",
         f"  scan_workers: {int(data['scan_workers'])}",
         f"  mft_procs: {int(data.get('mft_procs') or 0)}",
@@ -160,9 +160,15 @@ def _write_settings_yaml(path: str, data: dict) -> None:
         f"  search_memory_index: {'true' if data.get('search_memory_index', True) else 'false'}",
         f"  temp_cleanup: {'true' if data.get('temp_cleanup', True) else 'false'}",
         f"  auto_check_updates: {'true' if data.get('auto_check_updates', True) else 'false'}",
-        f"  update_badge: {'true' if data.get('update_badge', True) else 'false'}",
         f"  perf_prompt: {'true' if data.get('perf_prompt', True) else 'false'}",
         f"  remember_window_size: {'true' if data.get('remember_window_size', True) else 'false'}",
+        f"  close_action: {str(data.get('close_action') or 'ask')}",
+        f"  tray_keep_alive: {'true' if data.get('tray_keep_alive', False) else 'false'}",
+        f"  path_picker_mode: {str(data.get('path_picker_mode') or 'builtin')}",
+        f"  cli_auto_approve_danger: {'true' if data.get('cli_auto_approve_danger', False) else 'false'}",
+        f"  ai_gui_allow_danger: {'true' if data.get('ai_gui_allow_danger', False) else 'false'}",
+        f"  safety_risk_prompt: {'true' if data.get('safety_risk_prompt', True) else 'false'}",
+        f"  cli_confirm_timeout: {_clamp_cli_confirm_timeout(data.get('cli_confirm_timeout', 180))}",
         f"  window_width: {int(data.get('window_width') or 0)}",
         f"  window_height: {int(data.get('window_height') or 0)}",
         f"  log_sanitize: {'true' if data.get('log_sanitize', True) else 'false'}",
@@ -174,7 +180,20 @@ def _write_settings_yaml(path: str, data: dict) -> None:
         f"  snapshot_dir: {_yaml_quote(snap)}",
         f"  delete_blacklist: {_yaml_quote(_delete_blacklist_to_yaml(data.get('delete_blacklist') or []))}",
         f"  pinned_snapshots: {_yaml_quote(_pinned_snapshots_to_yaml(data.get('pinned_snapshots') or []))}",
+        f"  snapshot_order: {_yaml_quote(_snapshot_order_to_yaml(data.get('snapshot_order') or []))}",
+        f"  snapshot_sort: {_normalize_snapshot_sort(data.get('snapshot_sort', 'time-desc'))}",
+        f"  last_app_version: {_yaml_quote(_version.normalize_version(data.get('last_app_version')) or '')}",
         "ui:",
+        f"  ui_version: {_normalize_ui_version(data.get('ui_version', 'v2'))}",
+        f"  ui_v2_welcome_seen: {'true' if data.get('ui_v2_welcome_seen', True) else 'false'}",
+        f"  ui_feedback_v1_done: {'true' if data.get('ui_feedback_v1_done', False) else 'false'}",
+        f"  ui_custom_titlebar: {'true' if data.get('ui_custom_titlebar', True) else 'false'}",
+        f"  ui_tree_style: {_normalize_ui_tree_style(data.get('ui_tree_style', 'segmented'))}",
+        f"  ui_tree_anim: {_normalize_ui_tree_anim(data.get('ui_tree_anim', 'accordion'))}",
+        f"  ui_reduce_motion: {'true' if data.get('ui_reduce_motion', False) else 'false'}",
+        f"  ui_anim_speed: {_normalize_ui_anim_speed(data.get('ui_anim_speed', 1.0))}",
+        f"  ui_colors: {_yaml_quote(_ui_colors_to_yaml(data.get('ui_colors')))}",
+        f"  ui_presets: {_yaml_quote(_ui_presets_to_yaml(data.get('ui_presets')))}",
         f"  ui_parent_row_bg: {'true' if data.get('ui_parent_row_bg', False) else 'false'}",
         f"  ui_parent_row_dim: {'true' if data.get('ui_parent_row_dim', False) else 'false'}",
         f"  ui_hover_group_outline: {'true' if data.get('ui_hover_group_outline', False) else 'false'}",
@@ -185,16 +204,6 @@ def _write_settings_yaml(path: str, data: dict) -> None:
         f"  ui_multiselect_double_esc: {'true' if data.get('ui_multiselect_double_esc', True) else 'false'}",
         f"  ui_tool_panel_open: {'true' if data.get('ui_tool_panel_open', False) else 'false'}",
         f"  ui_tool_panel_width: {int(data.get('ui_tool_panel_width') or wingeom.PANEL_W_DEFAULT)}",
-        "ai:",
-        f"  enabled: {'true' if _as_bool(ai.get('enabled'), False) else 'false'}",
-        f"  base_url: {_yaml_quote(base_url)}",
-        f"  model: {_yaml_quote(str(ai.get('model') or ''))}",
-        f"  api_key: {_yaml_quote(str(ai.get('api_key') or ''))}",
-        f"  extra_prompt: {_yaml_quote(str(ai.get('extra_prompt') or ''))}",
-        f"  consented: {'true' if _as_bool(ai.get('consented'), False) else 'false'}",
-        f"  model_options: {_yaml_quote(_model_options_to_yaml(ai.get('model_options') or []))}",
-        f"  cleanup_max_depth: {int(_normalize_cleanup_max_depth(ai.get('cleanup_max_depth')))}",
-        f"  enabled_tools: {_yaml_quote(_enabled_tools_to_yaml(ai.get('enabled_tools') if ai.get('enabled_tools') is not None else _default_enabled_tools()))}",
         "",
     ]
     # 两个后台线程可能同时写配置（测试结果落盘与设置保存），
@@ -215,6 +224,106 @@ def _write_settings_yaml(path: str, data: dict) -> None:
             except OSError:
                 pass
             raise
+
+
+def _patch_settings_yaml_perf_tests(
+    path: str,
+    perf_tests_text: str,
+    *,
+    wsmc_version: str | None = None,
+) -> bool:
+    """原地原子更新磁盘 ``settings.yaml`` 中的 ``perf_tests`` 与 ``wsmc_version``。
+
+    仅改写 ``common`` 节下的 ``perf_tests`` 字段及顶层 ``wsmc_version``，保留磁盘上其他所有配置
+    （防止后台测速进程用启动时的旧配置覆盖另一个进程刚刚保存的新设置）。
+    若文件不存在、结构不可解析或不是分节格式，返回 ``False`` 由调用方回退全量写盘。
+    """
+    with _WRITE_LOCK:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return False
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        if "\x00" in text:
+            return False
+        try:
+            _parse_settings_text(text)
+        except ValueError:
+            return False
+        if text.startswith(_SETTINGS_SIGNATURE) and not text.endswith("\n"):
+            return False
+
+        new_line = f"  perf_tests: {_yaml_quote(str(perf_tests_text or ''))}"
+        ver_str = _version.normalize_version(wsmc_version) or _version.__version__
+        ver_line = f"wsmc_version: {_yaml_quote(ver_str)}"
+        norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = norm_text.split("\n")
+        if norm_text.endswith("\n") and lines and lines[-1] == "":
+            lines.pop()
+        in_common = False
+        common_idx = -1
+        ver_idx = -1
+        replaced = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                key, sep, rest = stripped.partition(":")
+                if sep and not rest.strip():
+                    in_common = key.strip().lower() == "common"
+                    if in_common and common_idx < 0:
+                        common_idx = i
+                else:
+                    in_common = False
+                    if sep and key.strip() == "wsmc_version" and ver_idx < 0:
+                        ver_idx = i
+                continue
+            if in_common:
+                key, sep, _rest = stripped.partition(":")
+                if sep and key.strip() == "perf_tests":
+                    lines[i] = new_line
+                    replaced = True
+
+        if ver_idx >= 0:
+            lines[ver_idx] = ver_line
+        if not replaced:
+            if common_idx < 0:
+                return False
+            lines.insert(common_idx + 1, new_line)
+        if ver_idx < 0 and common_idx >= 0:
+            lines.insert(common_idx, ver_line)
+
+        out_text = "\n".join(lines) + "\n"
+        # 写盘前再校验一次解析结果，若原文件含手工多行续行导致替换后格式非法，退回全量规范写盘。
+        try:
+            _parse_settings_text(out_text)
+        except ValueError:
+            return False
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp = _tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".",
+            suffix=".tmp",
+            dir=parent or ".",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(out_text)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
 
 
 def _common_view(data: dict) -> dict:

@@ -20,9 +20,21 @@ import os
 import tempfile
 import threading
 import zipfile
+import zlib
+
+try:
+    from compression.zstd import ZstdError as _ZstdError
+except Exception:  # noqa: BLE001
+    _ZstdError = None  # type: ignore[assignment]
+
+_STREAM_CORRUPT_ERRORS: tuple[type[BaseException], ...] = (
+    (zipfile.BadZipFile, EOFError, zlib.error, _ZstdError)
+    if _ZstdError is not None
+    else (zipfile.BadZipFile, EOFError, zlib.error)
+)
 
 from .i18n import t
-from .models import SnapshotMeta
+from .models import SnapshotMeta, parse_schedule_run_id
 from .snapshot import SnapshotError, read_meta, write_meta_note
 
 # zip 内固定成员名。
@@ -42,6 +54,10 @@ _atexit_registered = False
 
 class CompressError(Exception):
     """压缩 / 解压相关错误。"""
+
+
+class CompressCancelled(CompressError):
+    """快照压缩过程被调用方主动取消。"""
 
 
 def is_compressed_path(path: str) -> bool:
@@ -71,6 +87,8 @@ def _meta_to_json(meta: SnapshotMeta) -> str:
             "actual_size_total": meta.actual_size_total,
             "actual_size_recorded": bool(meta.actual_size_recorded),
             "actual_size_unrecorded": meta.actual_size_unrecorded,
+            "trigger_kind": (meta.trigger_kind or "").strip(),
+            "schedule_run_id": parse_schedule_run_id(meta.schedule_run_id),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -99,6 +117,8 @@ def _meta_from_json(text: str) -> SnapshotMeta:
             actual_size_total=int(data.get("actual_size_total", 0)),
             actual_size_recorded=bool(data.get("actual_size_recorded", False)),
             actual_size_unrecorded=int(data.get("actual_size_unrecorded", 0)),
+            trigger_kind=str(data.get("trigger_kind") or "").strip(),
+            schedule_run_id=parse_schedule_run_id(data.get("schedule_run_id")),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SnapshotError(
@@ -107,17 +127,44 @@ def _meta_from_json(text: str) -> SnapshotMeta:
         ) from exc
 
 
-def compress_db(db_path: str, meta: SnapshotMeta | None = None) -> str:
+def _unique_temp_path(target_path: str, tag: str) -> str:
+    """在 ``target_path`` 同目录生成独占唯一临时文件路径，避免并发写冲突。"""
+    abs_target = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_target) or "."
+    base = os.path.basename(abs_target)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{base}.", suffix=f".{tag}", dir=parent)
+    os.close(fd)
+    return tmp_path
+
+
+_COMPRESS_CHUNK_BYTES = 1024 * 1024
+# Python 3.14 标准库内置 Zstandard：速度约传统 DEFLATE 中档的 8-10 倍且压缩率更优；
+# 解压侧 zipfile 自动按成员头识别方法，对历史 DEFLATE .dbz 保持 100% 向后兼容。
+_ZIP_ZSTD = getattr(zipfile, "ZIP_ZSTANDARD", None)
+_DEFAULT_ZIP_COMPRESSION = _ZIP_ZSTD if _ZIP_ZSTD is not None else zipfile.ZIP_DEFLATED
+_DEFAULT_COMPRESS_LEVEL = 3 if _ZIP_ZSTD is not None else 6
+
+
+def compress_db(
+    db_path: str,
+    meta: SnapshotMeta | None = None,
+    *,
+    dest_path: str | None = None,
+    cancel=None,
+) -> str:
     """把一份 ``.db`` 压成同目录下的 ``.dbz``，成功后删除 ``.db``。
 
     Args:
-        db_path: 未压缩快照路径（必须以 ``.db`` 结尾）。
+        db_path: 未压缩快照路径（或 ``.part`` 暂存数据库路径）。
         meta: 可选；不传则从 ``db_path`` 读取。写入 zip 的 ``meta.json``。
+        dest_path: 可选目标 ``.dbz`` 路径；传入时直接原子发布到该路径。
+        cancel: 可选无参取消检查回调；返回 True 时中止压缩并清理临时文件。
 
     Returns:
         生成的 ``.dbz`` 绝对路径。
 
     Raises:
+        CompressCancelled: 压缩过程中收到取消信号。
         CompressError: 源文件不存在或压缩失败（失败时尽量保留原 ``.db``）。
     """
     if not os.path.isfile(db_path):
@@ -127,6 +174,8 @@ def compress_db(db_path: str, meta: SnapshotMeta | None = None) -> str:
         )
     if is_compressed_path(db_path):
         return db_path
+    if cancel is not None and cancel():
+        raise CompressCancelled(t("压缩已取消", "Compression cancelled"))
 
     if meta is None:
         try:
@@ -134,25 +183,50 @@ def compress_db(db_path: str, meta: SnapshotMeta | None = None) -> str:
         except SnapshotError as exc:
             raise CompressError(str(exc)) from exc
 
-    root, ext = os.path.splitext(db_path)
-    dbz_path = (root + DBZ_SUFFIX) if ext.lower() == ".db" else (db_path + DBZ_SUFFIX)
+    if dest_path:
+        dbz_path = os.path.abspath(dest_path)
+    else:
+        root, ext = os.path.splitext(db_path)
+        dbz_path = (root + DBZ_SUFFIX) if ext.lower() == ".db" else (db_path + DBZ_SUFFIX)
 
-    tmp_path = dbz_path + ".partial"
+    tmp_path = ""
     try:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        tmp_path = _unique_temp_path(dbz_path, "partial")
+        use_zip64 = os.path.getsize(db_path) * 1.05 > zipfile.ZIP64_LIMIT
         with zipfile.ZipFile(
-            tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+            tmp_path,
+            "w",
+            compression=_DEFAULT_ZIP_COMPRESSION,
+            compresslevel=_DEFAULT_COMPRESS_LEVEL,
         ) as zf:
             zf.writestr(_META_MEMBER, _meta_to_json(meta))
-            zf.write(db_path, arcname=_DATA_MEMBER)
-        # 原子替换：先写 partial，再替换目标。
-        if os.path.exists(dbz_path):
-            os.remove(dbz_path)
+            if cancel is not None and cancel():
+                raise CompressCancelled(t("压缩已取消", "Compression cancelled"))
+            with (
+                open(db_path, "rb") as src,
+                zf.open(_DATA_MEMBER, "w", force_zip64=use_zip64) as dst,
+            ):
+                while True:
+                    if cancel is not None and cancel():
+                        raise CompressCancelled(t("压缩已取消", "Compression cancelled"))
+                    chunk = src.read(_COMPRESS_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+        if cancel is not None and cancel():
+            raise CompressCancelled(t("压缩已取消", "Compression cancelled"))
+        # 原子替换：先写同目录唯一临时文件，再直接覆盖目标。
         os.replace(tmp_path, dbz_path)
+    except CompressCancelled:
+        try:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     except OSError as exc:
         try:
-            if os.path.exists(tmp_path):
+            if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
             pass
@@ -184,9 +258,16 @@ def read_meta_any(path: str) -> SnapshotMeta:
                         t(f"压缩快照缺少 meta.json：{path}",
                           f"Compressed snapshot is missing meta.json: {path}")
                     ) from exc
-        except zipfile.BadZipFile as exc:
+        except _STREAM_CORRUPT_ERRORS as exc:
             raise SnapshotError(
                 t(f"压缩快照损坏：{path}", f"Compressed snapshot is corrupt: {path}")
+            ) from exc
+        except NotImplementedError as exc:
+            raise SnapshotError(
+                t(
+                    f"压缩快照使用了当前版本不支持的压缩方式：{path}",
+                    f"Compressed snapshot uses an unsupported compression method: {path}",
+                )
             ) from exc
         except OSError as exc:
             raise SnapshotError(
@@ -364,7 +445,7 @@ def ensure_db_path(path: str) -> str:
                 t(f"解压快照结果为空：{path}",
                   f"Decompressed snapshot is empty: {path}")
             )
-    except (OSError, zipfile.BadZipFile, SnapshotError, CompressError) as exc:
+    except (OSError, NotImplementedError, SnapshotError, CompressError, *_STREAM_CORRUPT_ERRORS) as exc:
         try:
             if os.path.isfile(temp_path):
                 os.remove(temp_path)
@@ -425,43 +506,61 @@ def update_dbz_note(dbz_path: str, note: str) -> str:
             t(f"压缩快照不存在：{dbz_path}",
               f"Compressed snapshot not found: {dbz_path}")
         )
+    tmp = ""
     try:
-        with zipfile.ZipFile(dbz_path, "r") as zf:
+        with zipfile.ZipFile(dbz_path, "r") as src_zf:
             try:
-                meta_raw = zf.read(_META_MEMBER)
+                meta_raw = src_zf.read(_META_MEMBER)
             except KeyError as exc:
                 raise SnapshotError(
                     t(f"压缩快照缺少 meta.json：{dbz_path}",
                       f"Compressed snapshot is missing meta.json: {dbz_path}")
                 ) from exc
             try:
-                data_raw = zf.read(_DATA_MEMBER)
+                data_info = src_zf.getinfo(_DATA_MEMBER)
             except KeyError as exc:
                 raise SnapshotError(
                     t(f"压缩快照缺少 data.db：{dbz_path}",
                       f"Compressed snapshot is missing data.db: {dbz_path}")
                 ) from exc
-        meta = _meta_from_json(meta_raw.decode("utf-8"))
-        meta.note = text
-        tmp = dbz_path + ".note-partial"
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        with zipfile.ZipFile(
-            tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
-        ) as zf:
-            zf.writestr(_META_MEMBER, _meta_to_json(meta))
-            zf.writestr(_DATA_MEMBER, data_raw)
+            meta = _meta_from_json(meta_raw.decode("utf-8"))
+            meta.note = text
+            tmp = _unique_temp_path(dbz_path, "note-partial")
+            use_zip64 = data_info.file_size * 1.05 > zipfile.ZIP64_LIMIT
+            with zipfile.ZipFile(
+                tmp,
+                "w",
+                compression=_DEFAULT_ZIP_COMPRESSION,
+                compresslevel=_DEFAULT_COMPRESS_LEVEL,
+            ) as dst_zf:
+                dst_zf.writestr(_META_MEMBER, _meta_to_json(meta))
+                with (
+                    src_zf.open(data_info, "r") as src_stream,
+                    dst_zf.open(_DATA_MEMBER, "w", force_zip64=use_zip64) as dst_stream,
+                ):
+                    while True:
+                        chunk = src_stream.read(_COMPRESS_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        dst_stream.write(chunk)
+        # 两个压缩句柄均已关闭后再原子替换，避免 Windows 上文件占用报错
         os.replace(tmp, dbz_path)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, NotImplementedError, *_STREAM_CORRUPT_ERRORS) as exc:
         try:
-            tmp = dbz_path + ".note-partial"
-            if os.path.exists(tmp):
+            if tmp and os.path.exists(tmp):
                 os.remove(tmp)
         except OSError:
             pass
         raise CompressError(
             t(f"写入备注失败：{exc}", f"Failed to write note: {exc}")
         ) from exc
+    except BaseException:
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     # 备注变了不改变 data.db 内容，但 mtime 变了 → 清会话解压登记
     drop_cache_for(dbz_path)
     return text

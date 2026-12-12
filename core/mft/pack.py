@@ -140,11 +140,60 @@ class FoldNames:
 
 
 @dataclass(slots=True)
+class DirectMftColumns:
+    """进程内多线程直写列存储：跳过 30B meta 打包/解包与中间拷贝。
+
+    各解析线程经各自独立的 ``memoryview`` 写互不重叠的记录号区间，
+    在 Python 3.14 无锁多线程下彻底避开对象级临界区争抢。
+    """
+
+    live: bytearray
+    is_dir: bytearray
+    data_size: array
+    mtime: array
+    actual_size: array
+    actual_src: bytearray
+    base_of: dict[int, int] = field(default_factory=dict)
+    ext_attrs: list[tuple[int, int, int, int, int, int]] = field(default_factory=list)
+    size_overflow: bool = False
+
+    @classmethod
+    def allocate(cls, n: int) -> "DirectMftColumns":
+        return cls(
+            live=bytearray(n),
+            is_dir=bytearray(n),
+            data_size=array("q", [0]) * n,
+            mtime=array("I", [0]) * n,
+            actual_size=array("q", [-1]) * n,
+            actual_src=bytearray(n),
+        )
+
+
+@dataclass(slots=True)
+class DirectFoldChunk:
+    """单个解析分片产出的已折叠名字表：已完成同记录短名过滤与去重。
+
+    ``utf8_blob`` 以 ``b"\\x00"`` 分隔 ``len(child)`` 个 UTF-8 名字，
+    ``ns`` 保存每条名字的 NTFS 命名空间（0/1/2/3），供建树阶段对跨扩展记录
+    拆分文件名的条目补做跨记录短名过滤与去重。
+    """
+
+    child: array
+    parent: array
+    real: array
+    utf8_blob: bytes
+    ns: bytearray | None = None
+
+    def __len__(self) -> int:
+        return len(self.child)
+
+
+@dataclass(slots=True)
 class CompactMftTable:
     """worker 紧凑产物：整表 meta + 全局文件名行（跳过 ParsedRecord 再膨胀）。"""
 
     n_records: int
-    meta: bytes  # n_records * META_SIZE
+    meta: bytes  # n_records * META_SIZE；走 columns 直通时可为空串
     names: CompactNames = field(default_factory=CompactNames)
     # 分块路径逐段折叠后的文件名行；非空时建树只看它，names 不再整表驻留
     fold: "FoldNames | None" = None
@@ -152,6 +201,9 @@ class CompactMftTable:
     link_targets: list[tuple[int, str]] = field(default_factory=list)
     # 重解析标签只有链接与挂载点有，占比极低，不占主表宽度
     reparse_tags: list[tuple[int, int]] = field(default_factory=list)
+    # 进程内无锁多线程直通列与已折叠名字分片（非空时建树零解包直通）
+    columns: "DirectMftColumns | None" = None
+    fold_chunks: "list[DirectFoldChunk] | None" = None
 
 
 def _chunk_ranges(n: int, procs: int) -> list[tuple[int, int]]:

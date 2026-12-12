@@ -22,9 +22,7 @@ DIALOG_METHODS = (
     "choose_snapshot_dir",
     "choose_snapshot_files",
     "delete_snapshot_folder",
-    "export_ai_chat",
     "export_app_log",
-    "import_ai_chat",
     "open_folder",
     "open_snapshot_dir",
     "open_url",
@@ -37,7 +35,6 @@ DIALOG_METHODS = (
 # 无参只读方法：调用它们只为了证明不抛异常。
 READ_ONLY_CALLS = (
     "get_app_log",
-    "list_modules",
     "list_fixed_drives",
     "list_perf_drives",
     "list_snapshots",
@@ -248,15 +245,9 @@ def test_settings_roundtrip(api):
     assert settings["scan_workers"] == 3
     assert settings["use_mft"] is False
 
-    # 恢复默认要重新读一遍全部设置项，从前这里因为 _modules 没初始化而抛异常。
+    # 恢复默认要重新读一遍全部设置项，确保重置后不抛异常且数值回退。
     assert call(api, "reset_settings")["ok"] is True
     assert call(api, "get_settings")["scan_workers"] != 3
-
-
-def test_module_dispatch(api):
-    """可选模块接口在不启用 AI 时返回可读错误，而不是抛异常。"""
-    assert isinstance(call(api, "list_modules"), dict)
-    assert "error" in call(api, "module_invoke", "ai", "chat", {})
 
 
 def test_migration_flow(api, tmp_path):
@@ -344,15 +335,9 @@ def test_remigration_flow(api, tmp_path, monkeypatch):
     assert rec["old_target_exists"] is True
     assert (link / "f.txt").read_text(encoding="utf-8") == "m"
 
-    # 后台作业先把结果写进登记表、再放开作业位，中间有一小段窗口。
-    # 机器忙的时候这个窗口会变宽，等登记表一变就去删会撞上「已有迁移正在进行」，
-    # 所以这里轮询到占位真正放开为止。
-    deleted: dict = {}
-    for _ in range(100):
-        deleted = call(api, "delete_old_target", str(link), True)
-        if "already running" not in str(deleted.get("error") or ""):
-            break
-        time.sleep(0.1)
+    # 后台作业写完登记表后还需落盘历史才放开占位，先等到占位真正清空（与语言无关）
+    assert _wait_until(lambda: api._link_job_busy_error() is None), "再次迁移作业位未释放"
+    deleted = call(api, "delete_old_target", str(link), True)
     assert deleted.get("ok") is True, deleted
     assert not (tmp_path / (first.name + " 旧目标")).exists()
     after = [r for r in (call(api, "list_directory_links").get("links") or []) if r["link"] == str(link)]
@@ -412,6 +397,8 @@ def test_delete_old_target_clears_missing_dir(api, tmp_path, monkeypatch):
     # 用户自己在资源管理器里把留下的旧目标删了
     shutil.rmtree(left)
 
+    # 后台作业写完登记表后还需落盘历史才放开占位，高负载下等占位真正清空再删（与语言无关）
+    assert _wait_until(lambda: api._link_job_busy_error() is None), "再次迁移作业位未释放"
     cleared = call(api, "delete_old_target", str(link), True)
     assert cleared.get("ok") is True, cleared
     assert not (_record() or {}).get("old_target")
@@ -485,64 +472,20 @@ def test_delete_path_and_link_records(api, tmp_path, monkeypatch):
         assert isinstance(call(api, name, *args), dict), f"{name} 没有返回字典"
 
 
-def test_start_scan_reports_pack_env_error(api, tree, monkeypatch):
-    """解包环境读不到时不启动扫描，把原因交回前端弹「重启或降级」的提示。
-
-    这条分支只在打包运行且展开目录已损坏时才走到，正常开发环境永远不触发，
-    所以必须显式构造，否则改动坏了也没人发现。
-    """
-    import app.api.scan as scan_mod
-
-    # 临时目录不是盘符根，实际不会启用多进程解析；这里显式声明会启用，
-    # 才能走到解包检查这条分支
-    monkeypatch.setattr(scan_mod, "is_mft_eligible", lambda _root: True)
-    monkeypatch.setattr(
-        scan_mod, "check_pack_env", lambda: (False, "FileNotFoundError: gone")
-    )
-    res = call(api, "start_scan", str(tree))
-    assert res.get("started") is not True
-    assert res.get("pack_env_error") == "FileNotFoundError: gone"
-    assert res.get("error")
-
-
-def test_start_scan_skips_pack_check_for_plain_folder(api, tree, monkeypatch):
-    """扫普通目录时根本不启用多进程解析，不该被解包环境拦住。
-
-    用户为一次只走多线程的扫描被迫点「单线程处理」既不必要，也会让
-    下次再弹一次。这里确认检查条件本身就把它排除了。
-    """
-    import app.api.scan as scan_mod
+def test_start_scan_no_longer_blocked_by_pack_env(api, tree, monkeypatch):
+    """MFT 改为进程内零拷贝线程池后，启动扫描不再受打包解包目录检查阻拦。"""
+    from core import packenv
 
     calls = {"n": 0}
 
-    def boom():
+    def boom(*_args, **_kwargs):
         calls["n"] += 1
-        return False, "should not be called"
+        return False, "FileNotFoundError: gone"
 
-    monkeypatch.setattr(scan_mod, "is_mft_eligible", lambda _root: False)
-    monkeypatch.setattr(scan_mod, "check_pack_env", boom)
+    monkeypatch.setattr(packenv, "check_pack_env", boom)
     res = call(api, "start_scan", str(tree))
     assert res.get("started") is True
-    assert calls["n"] == 0
-
-def test_start_scan_skips_check_when_no_parallel(api, tree, monkeypatch):
-    """用户选「单进程处理」时不再检查展开目录，直接开始扫描。
-
-    降级路径必须绕过这道检查：否则提示框刚说完「改用单进程」，
-    却因为同一个检查再拦一次，扫描永远起不来。
-    """
-    import app.api.scan as scan_mod
-
-    calls = {"n": 0}
-
-    def boom():
-        calls["n"] += 1
-        return False, "should not be called"
-
-    monkeypatch.setattr(scan_mod, "is_mft_eligible", lambda _root: True)
-    monkeypatch.setattr(scan_mod, "check_pack_env", boom)
-    res = call(api, "start_scan", str(tree), False, True)
-    assert res.get("started") is True
+    assert "pack_env_error" not in res
     assert calls["n"] == 0
 
 

@@ -21,6 +21,7 @@ v3 快照是邻接表结构（只存本段名字 + 父行 id）。对外接口�
 from .diff import Diff
 from .errors import DiffError, DiffRootMismatch, SearchCancelled
 from .links import compare_snapshots
+from .summary import build_diff_summary, fallback_reason_for_meta, matches_diff_filter
 
 __all__ = [
     "ChangeKind",
@@ -29,5 +30,8 @@ __all__ = [
     "DiffNode",
     "DiffRootMismatch",
     "SearchCancelled",
+    "build_diff_summary",
     "compare_snapshots",
+    "fallback_reason_for_meta",
+    "matches_diff_filter",
 ]

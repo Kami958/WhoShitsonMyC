@@ -237,6 +237,9 @@ def _minimal_file_record(
     rec_size: int = 1024,
     reparse_tag: int = 0,
     link_target: str = "",
+    base_record: int = 0,
+    namespace: int = 1,
+    real_size: int = 80,
 ) -> bytes:
     """构造可被 parse_record 识别的最小 FILE 记录。"""
     buf = bytearray(rec_size)
@@ -250,8 +253,8 @@ def _minimal_file_record(
         flags |= 0x0002
     struct.pack_into("<H", buf, 0x16, flags)
     struct.pack_into("<I", buf, 0x2C, number)
-    # base record ref = 0
-    struct.pack_into("<Q", buf, 0x20, 0)
+    # base record ref
+    struct.pack_into("<Q", buf, 0x20, base_record)
 
     off = 0x38
     # STANDARD_INFORMATION resident (minimal)
@@ -282,11 +285,11 @@ def _minimal_file_record(
     struct.pack_into("<H", buf, off + 0x14, 0x18)
     v = off + 0x18
     struct.pack_into("<Q", buf, v, parent)
-    struct.pack_into("<q", buf, v + 0x28, 100)
-    struct.pack_into("<q", buf, v + 0x30, 80)
+    struct.pack_into("<q", buf, v + 0x28, max(100, real_size))
+    struct.pack_into("<q", buf, v + 0x30, real_size)
     struct.pack_into("<I", buf, v + 0x38, 0x10 if is_dir else 0)
     buf[v + 0x40] = len(name)
-    buf[v + 0x41] = 1  # WIN32
+    buf[v + 0x41] = namespace & 0xFF
     buf[v + 0x42 : v + 0x42 + len(name_bytes)] = name_bytes
     off += fn_alen
 
@@ -400,8 +403,6 @@ def test_worker_parse_range_packs_full_meta():
     少传一个值会抛 struct.error，而上层 pipeline 捕获后静默回落串行解析——
     功能看起来正常，多进程加速却整段失效。故此处直调 worker，不走会兜底的入口。
     """
-    from multiprocessing import shared_memory
-
     from core.mft import parallel
 
     rec_size = 1024
@@ -414,15 +415,13 @@ def test_worker_parse_range_packs_full_meta():
     blob = b"".join(recs)
     n = len(recs)
 
-    shm = shared_memory.SharedMemory(create=True, size=len(blob))
+    shm = parallel.InProcBuffer(bytearray(blob))
     try:
-        shm.buf[: len(blob)] = blob
         start, meta, names, link_targets, tags = parallel._worker_parse_range(
             (shm.name, len(blob), 0, n, rec_size, 0, 4096)
         )
     finally:
         shm.close()
-        shm.unlink()
 
     assert start == 0
     assert len(meta) == n * parallel.META_SIZE
@@ -435,8 +434,6 @@ def test_worker_parse_range_packs_full_meta():
 
 def test_worker_parse_range_matches_serial_reparse_tag():
     """worker 与串行解析对 reparse_tag 的结果必须一致。"""
-    from multiprocessing import shared_memory
-
     from core.mft import parallel
 
     rec_size = 1024
@@ -451,15 +448,13 @@ def test_worker_parse_range_matches_serial_reparse_tag():
     assert serial[1] is not None
     assert serial[1].reparse_tag == tag
 
-    shm = shared_memory.SharedMemory(create=True, size=len(blob))
+    shm = parallel.InProcBuffer(bytearray(blob))
     try:
-        shm.buf[: len(blob)] = blob
         _start, meta, names, link_targets, tags = parallel._worker_parse_range(
             (shm.name, len(blob), 0, len(recs), rec_size, 0, 4096)
         )
     finally:
         shm.close()
-        shm.unlink()
 
     back = parallel._unpack_chunk(0, meta, names, link_targets, tags)
     assert back[1] is not None
@@ -886,8 +881,6 @@ def test_large_reparse_tag_goes_to_side_list():
 
 def test_compact_from_shared_memory_collector_runs():
     """整表多进程收集器（旧接口）能跑通，并把旁路带回表里。"""
-    from multiprocessing import shared_memory
-
     from core.mft import collect
 
     rec_size = 1024
@@ -903,15 +896,13 @@ def test_compact_from_shared_memory_collector_runs():
         )
     blob = b"".join(recs)
 
-    shm = shared_memory.SharedMemory(create=True, size=len(blob))
+    shm = collect.InProcBuffer(bytearray(blob))
     try:
-        shm.buf[: len(blob)] = blob
         table = collect.collect_compact_from_shared_memory(
             shm, len(blob), rec_size, workers=2
         )
     finally:
         shm.close()
-        shm.unlink()
 
     assert table.n_records == 8
     assert table.reparse_tags == [(3, 0xA0000003)]
@@ -920,8 +911,6 @@ def test_compact_from_shared_memory_collector_runs():
 
 def test_streaming_collector_runs_and_keeps_tags():
     """流式收集器（大卷热路径）：按段通知后收齐结果，旁路不丢。"""
-    from multiprocessing import shared_memory
-
     from core.mft import collect, parallel
 
     rec_size = 1024
@@ -937,9 +926,8 @@ def test_streaming_collector_runs_and_keeps_tags():
         )
     blob = b"".join(recs)
 
-    shm = shared_memory.SharedMemory(create=True, size=len(blob))
+    shm = collect.InProcBuffer(bytearray(blob))
     try:
-        shm.buf[: len(blob)] = blob
         collector = collect.StreamingCompactCollector(
             shm, len(blob), rec_size, workers=2
         )
@@ -951,7 +939,6 @@ def test_streaming_collector_runs_and_keeps_tags():
         table = collector.finish()
     finally:
         shm.close()
-        shm.unlink()
 
     assert table.n_records == 8
     assert table.reparse_tags == [(5, 0xA0000003)]
@@ -1812,3 +1799,202 @@ def test_complete_head_pops_on_failure(monkeypatch):
     else:
         raise AssertionError("失败时应当抛出")
     assert len(pending) == 1, "失败的队首没有出队"
+
+
+def test_filter_jobs_by_bitmap_skips_large_zero_blocks_and_keeps_head():
+    """$BITMAP 过滤只裁掉达到阈值的连续空闲块，首段元记录永不跳过。"""
+    from core.mft.volume import filter_jobs_by_bitmap
+
+    rec_size = 1024
+    blk = 1024 * 1024  # 1 MiB 测试粒度
+    # 4 个 1 MiB 块：块 0 全空（受保护必须留）、块 1 有效、块 2 全空（应跳过）、块 3 有效
+    bmp = bytearray(4 * 128)
+    bmp[1 * 128] = 0x01
+    bmp[3 * 128 + 5] = 0x80
+    jobs = [(0, 4096, 4 * blk)]
+    out = filter_jobs_by_bitmap(jobs, bytes(bmp), rec_size, min_skip_bytes=blk)
+    assert out == [(0, 4096, 2 * blk), (3 * blk, 4096 + 3 * blk, blk)]
+
+
+def test_direct_parse_and_fast_tree_match_serial():
+    """直通零中间对象解析 + 广度优先快路径建树，与串行解析及链接反查模式完全一致。"""
+    from core.mft import parallel
+    from core.mft.pack import CompactMftTable, DirectMftColumns
+    from core.mft.tree import build_entry_rows, build_entry_rows_from_compact
+    from core.mft.worker import InProcBuffer, _worker_parse_direct
+
+    rec_size = 1024
+    recs = [bytes(rec_size)] * 10
+    recs[5] = _minimal_file_record(number=5, name=".", is_dir=True, parent=5)
+    recs[6] = _minimal_file_record(number=6, name="子目录", is_dir=True, parent=5)
+    recs[7] = _minimal_file_record(number=7, name="测试.txt", parent=6)
+    recs[8] = _minimal_file_record(
+        number=8,
+        name="link_dir",
+        is_dir=True,
+        parent=5,
+        reparse_tag=0xA0000003,
+        link_target=r"D:\Target",
+    )
+    recs[9] = _minimal_file_record(number=9, name="top.bin", parent=5)
+    blob = b"".join(recs)
+    n = len(recs)
+
+    serial = parallel.parse_records_serial(blob, rec_size)
+    rows_s, fc_s, dc_s, tot_s, act_s, unrec_s = build_entry_rows(serial)
+
+    cols = DirectMftColumns.allocate(n)
+    shm = InProcBuffer(bytearray(blob))
+    try:
+        _st, _cnt, fchunk, lts, tags, eb, ea, ovf = _worker_parse_direct(
+            (shm.name, len(blob), 0, 0, n, rec_size, 0, 4096, cols, None)
+        )
+    finally:
+        shm.close()
+    assert not ovf
+    cols.base_of.update(eb)
+    cols.ext_attrs.extend(ea)
+
+    table = CompactMftTable(
+        n_records=n,
+        meta=b"",
+        link_targets=lts,
+        reparse_tags=tags,
+        columns=cols,
+        fold_chunks=[fchunk] if fchunk is not None else [],
+    )
+    batches: list = []
+    rows_d, fc_d, dc_d, tot_d, act_d, unrec_d = build_entry_rows_from_compact(
+        table, on_batch=lambda b: batches.extend(b), raw_tuples=True
+    )
+    assert rows_d == []
+    assert (fc_d, dc_d, tot_d, act_d, unrec_d) == (fc_s, dc_s, tot_s, act_s, unrec_s)
+    assert sorted(r[2] for r in batches) == sorted(r.name for r in rows_s)
+    # 验证广度优先产出的 parent_id 非递减（根 None 排第 0 位）
+    pids = [r[1] for r in batches[1:]]
+    assert pids == sorted(pids)
+
+    # 验证 links_only 反查快路径统计与回调一致
+    seen_links: list[tuple[str, int, str]] = []
+    _r2, fc_l, dc_l, tot_l, act_l, unrec_l = build_entry_rows_from_compact(
+        table,
+        on_link=lambda rel, tag, raw: seen_links.append((rel, tag, raw)),
+        links_only=True,
+    )
+    assert (fc_l, dc_l, tot_l, act_l, unrec_l) == (fc_s, dc_s, tot_s, act_s, unrec_s)
+    assert seen_links == [("link_dir", 0xA0000003, r"D:\Target")]
+
+
+def test_direct_parse_extension_filters_cross_record_dos_short_name():
+    """短名在主记录、长名在扩展记录（及反向与跨记录重复名）时，直通快路径不双算。"""
+    from core.mft import parallel
+    from core.mft.pack import CompactMftTable, DirectMftColumns
+    from core.mft.tree import build_entry_rows, build_entry_rows_from_compact
+    from core.mft.worker import InProcBuffer, _worker_parse_direct
+
+    rec_size = 1024
+    recs = [bytes(rec_size)] * 14
+    recs[5] = _minimal_file_record(number=5, name=".", is_dir=True, parent=5)
+    # 场景1：主记录 #6 只有 DOS 短名，扩展记录 #7 携带 Win32 长名
+    recs[6] = _minimal_file_record(
+        number=6, name="LONGFI~1.TXT", parent=5, namespace=2, real_size=500
+    )
+    recs[7] = _minimal_file_record(
+        number=7, name="LongFileName.txt", parent=5, base_record=6, namespace=1, real_size=500
+    )
+    # 场景2：主记录 #8 有 Win32 长名，扩展记录 #9 只有 DOS 短名
+    recs[8] = _minimal_file_record(
+        number=8, name="AnotherLong.bin", parent=5, namespace=1, real_size=300
+    )
+    recs[9] = _minimal_file_record(
+        number=9, name="ANOTHE~1.BIN", parent=5, base_record=8, namespace=2, real_size=300
+    )
+    # 场景3：主记录 #10 与扩展记录 #11 含相同父目录与同名
+    recs[10] = _minimal_file_record(
+        number=10, name="same.dat", parent=5, namespace=3, real_size=200
+    )
+    recs[11] = _minimal_file_record(
+        number=11, name="same.dat", parent=5, base_record=10, namespace=1, real_size=200
+    )
+    blob = b"".join(recs)
+    n = len(recs)
+
+    serial = parallel.parse_records_serial(blob, rec_size)
+    rows_s, fc_s, dc_s, tot_s, act_s, unrec_s = build_entry_rows(serial)
+
+    cols = DirectMftColumns.allocate(n)
+    shm = InProcBuffer(bytearray(blob))
+    try:
+        # 故意跨两个分片拆开主记录与扩展记录，模拟真实分块并发场景
+        fchunks = []
+        all_lts = []
+        all_tags = []
+        for s_rec, e_rec in ((0, 7), (7, n)):
+            _st, _cnt, fc_chunk, lts, tags, eb, ea, ovf = _worker_parse_direct(
+                (shm.name, len(blob), s_rec * rec_size, s_rec, e_rec, rec_size, 0, 4096, cols, None)
+            )
+            assert not ovf
+            if fc_chunk is not None:
+                fchunks.append(fc_chunk)
+            all_lts.extend(lts)
+            all_tags.extend(tags)
+            cols.base_of.update(eb)
+            cols.ext_attrs.extend(ea)
+    finally:
+        shm.close()
+
+    table = CompactMftTable(
+        n_records=n,
+        meta=b"",
+        link_targets=all_lts,
+        reparse_tags=all_tags,
+        columns=cols,
+        fold_chunks=fchunks,
+    )
+    rows_d, fc_d, dc_d, tot_d, act_d, unrec_d = build_entry_rows_from_compact(table)
+    assert (fc_d, dc_d, tot_d, act_d, unrec_d) == (fc_s, dc_s, tot_s, act_s, unrec_s)
+    assert fc_d == 3
+    assert tot_d == 1000
+    assert sorted(r.name for r in rows_d if not r.is_dir) == [
+        "AnotherLong.bin",
+        "LongFileName.txt",
+        "same.dat",
+    ]
+
+
+def test_direct_parse_ignores_stale_zero_bitmap_for_loaded_block():
+    """已读入内存的数据块不再逐位盲信位图零位，记录头 IN_USE=1 的新建文件不可漏扫。"""
+    from core.mft.pack import CompactMftTable, DirectMftColumns
+    from core.mft.tree import build_entry_rows_from_compact
+    from core.mft.worker import InProcBuffer, _worker_parse_direct
+
+    rec_size = 1024
+    recs = [bytes(rec_size)] * 10
+    recs[5] = _minimal_file_record(number=5, name=".", is_dir=True, parent=5)
+    recs[6] = _minimal_file_record(number=6, name="just_created.txt", parent=5, real_size=123)
+    blob = b"".join(recs)
+    stale_zero_bitmap = bytes(4)  # 全部位均为 0，模拟活动盘位图刷盘滞后
+
+    cols = DirectMftColumns.allocate(len(recs))
+    shm = InProcBuffer(bytearray(blob))
+    try:
+        _st, _cnt, fchunk, lts, tags, eb, ea, ovf = _worker_parse_direct(
+            (shm.name, len(blob), 0, 0, len(recs), rec_size, 0, 4096, cols, stale_zero_bitmap)
+        )
+    finally:
+        shm.close()
+    assert not ovf
+    cols.base_of.update(eb)
+    cols.ext_attrs.extend(ea)
+    table = CompactMftTable(
+        n_records=len(recs),
+        meta=b"",
+        link_targets=lts,
+        reparse_tags=tags,
+        columns=cols,
+        fold_chunks=[fchunk] if fchunk is not None else [],
+    )
+    rows, fc, _dc, tot, _act, _unrec = build_entry_rows_from_compact(table)
+    assert fc == 1
+    assert tot == 123
+    assert [r.name for r in rows if not r.is_dir] == ["just_created.txt"]

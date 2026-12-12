@@ -13,7 +13,7 @@ import pathlib
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-PACKAGES = ("core", "app", "modules")
+PACKAGES = ("core", "backend", "app", "cli")
 
 
 def module_names() -> list[str]:
@@ -44,14 +44,12 @@ def test_legacy_import_paths_still_work():
     """拆分后老导入路径照旧可用，外部代码与前端桥接不受影响。"""
     import core.differ
     import core.store
-    import modules.ai.service
     from app import Api
     from core import store_paths, store_values, store_yaml
 
     assert core.differ.Diff is not None
     assert core.differ.compare_snapshots is not None
     assert Api is not None
-    assert modules.ai.service.AiService is not None
 
     # 从 store.py 搬出去的名字要能从老路径拿回来，否则老代码会 ImportError。
     missing = []
@@ -66,7 +64,7 @@ def test_legacy_import_paths_still_work():
 
 @pytest.mark.parametrize(
     ("package", "legacy"),
-    [("core/differ_pkg", "core.differ"), ("modules/ai/service_pkg", "modules.ai.service")],
+    [("core/differ_pkg", "core.differ")],
 )
 def test_implementation_does_not_import_legacy_shell(package, legacy):
     """实现包不反向导入兼容壳，否则会形成环。"""

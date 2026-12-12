@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from .. import applog
 from ..i18n import t
 from ..models import SnapshotMeta
 from ..snapshot import EntryRow, NullWriter, SnapshotWriter
@@ -83,17 +84,30 @@ def _env_truthy(name: str) -> bool:
 
 
 def _is_admin() -> bool:
-    """当前进程是否具备管理员权限（读 $MFT 必需）。
+    """当前进程是否具备管理员权限（读 $MFT 必需，委托 ``core.win_env``）。"""
+    from ..win_env import is_admin
 
-    非 Windows 返回 True（本模块本就不会在非 NT 上启用）。
+    return is_admin(default_non_win=True)
+
+
+def can_read_mft_volume(root: str) -> bool:
+    """检查硬件与权限是否允许直接读取卷 MFT：Windows、管理员、盘符根、NTFS。
+
+    不检查「尝试 MFT 扫描」设置开关，供性能测试判断是否可测量 MFT 读速与解析性能。
     """
     if os.name != "nt":
-        return True
+        return False
+    if _env_truthy("WSMC_DISABLE_MFT"):
+        return False
+    if not _is_admin():
+        return False
+    dr = _drive_letter_and_root(root)
+    if dr is None:
+        return False
+    _letter, drive_root = dr
     try:
-        import ctypes
-
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:  # noqa: BLE001
+        return is_ntfs_volume(drive_root)
+    except Exception:
         return False
 
 
@@ -105,12 +119,7 @@ def is_mft_eligible(root: str) -> bool:
 
     **非管理员一律不走 MFT**（设置勾选可保留；扫描侧回退常规目录遍历）。
     """
-    if os.name != "nt":
-        return False
-    if _env_truthy("WSMC_DISABLE_MFT"):
-        return False
-    # 读 \\\\.\\C: 需要提升权限；非管理员直接不合格，避免开卷失败再回退
-    if not _is_admin():
+    if not can_read_mft_volume(root):
         return False
     enabled = _env_truthy("WSMC_USE_MFT")
     if not enabled:
@@ -120,16 +129,7 @@ def is_mft_eligible(root: str) -> bool:
             enabled = bool(get_use_mft())
         except Exception:
             enabled = True  # 与 store 默认一致
-    if not enabled:
-        return False
-    dr = _drive_letter_and_root(root)
-    if dr is None:
-        return False
-    _letter, drive_root = dr
-    try:
-        return is_ntfs_volume(drive_root)
-    except Exception:
-        return False
+    return bool(enabled)
 
 
 def _fmt_mib(n: int) -> str:
@@ -148,7 +148,7 @@ class _AsyncRowWriter:
         self,
         writer: SnapshotWriter | NullWriter,
         *,
-        maxsize: int = 8,
+        maxsize: int = 16,
     ) -> None:
         self._writer = writer
         self._q: queue.Queue = queue.Queue(maxsize=maxsize)
@@ -236,6 +236,8 @@ def scan_mft_to_snapshot(
     workers: int | None = None,
     read_threads: int | None = None,
     on_link: LinkCallback | None = None,
+    trigger_kind: str = "",
+    schedule_run_id: int | None = None,
 ) -> SnapshotMeta:
     """用 MFT 扫描盘符根。
 
@@ -257,8 +259,15 @@ def scan_mft_to_snapshot(
     if not is_mft_eligible(root):
         raise MftUnavailable("not an NTFS drive root")
 
+    from ..models import parse_schedule_run_id
+
     letter, drive_root = _drive_letter_and_root(root)  # type: ignore[misc]
-    meta = SnapshotMeta(root=drive_root, scanned_at=now or time.time())
+    meta = SnapshotMeta(
+        root=drive_root,
+        scanned_at=now or time.time(),
+        trigger_kind=str(trigger_kind or "").strip(),
+        schedule_run_id=parse_schedule_run_id(schedule_run_id),
+    )
     # 走 MFT 的根必是盘符根；用 drive_root 取剩余空间
     from ..scanner import query_free_size
 
@@ -270,6 +279,8 @@ def scan_mft_to_snapshot(
 
     handle = None
     mft_workers = 1
+    t_mft0 = time.perf_counter()
+    raw_read_s = 0.0
     try:
         pg.emit(
             0,
@@ -278,9 +289,11 @@ def scan_mft_to_snapshot(
         )
 
         try:
+            t_open0 = time.perf_counter()
             handle = open_volume(letter)
             boot_raw = read_at(handle, 0, 512)
             boot: BootInfo = parse_boot(boot_raw)
+            t_open_s = max(0.0, time.perf_counter() - t_open0)
         except MftIoError as exc:
             raise MftUnavailable(str(exc)) from exc
         except (OSError, ValueError, struct.error) as exc:
@@ -347,6 +360,21 @@ def scan_mft_to_snapshot(
         mft_workers = result.workers
         table = result.table
         nrec = result.n_records
+        shm_size = int(getattr(result, "shm_size", 0) or 0)
+        raw_read_s = t_open_s + float(result.read_s or 0.0)
+        t_after_parse = time.perf_counter()
+        del result
+
+        mft_stage_s = max(0.0, t_after_parse - t_mft0)
+        clamped_read = min(max(0.0, raw_read_s), mft_stage_s)
+        pure_parse_s = max(0.0, mft_stage_s - clamped_read)
+        applog.debug(
+            "MFT read+parse finished"
+            f" | drive={drive_root} | records={nrec} | workers={mft_workers}"
+            f" | read_threads={read_threads or 1} | buf_mib={shm_size / (1024 * 1024):.1f}"
+            f" | read_s={clamped_read:.3f} | parse_tail_s={pure_parse_s:.3f}"
+            f" | pipeline_wall_s={mft_stage_s:.3f}"
+        )
 
         pg.emit(
             nrec,
@@ -374,94 +402,124 @@ def scan_mft_to_snapshot(
             gc.disable()
         try:
             if db_path is None:
-                writer_ctx = NullWriter()
-            else:
-                writer_ctx = SnapshotWriter(db_path, root=meta.root)
-            with writer_ctx as writer:
-                async_w = _AsyncRowWriter(writer)
-                # 不落库时（反查的扫盘模式）没有「写入」这回事，进度文案别乱说
-                tree_msg = (
-                    t("MFT：构建目录树", "MFT: building tree")
-                    if db_path is None
-                    else t("MFT：构建并写入", "MFT: building & writing")
-                )
+                # 不落库模式（反查链接扫盘）：跳过写线程与百万条行对象构造，直通剪枝建树
+                if _span_start:
+                    _span_start("drain_rows")
                 try:
-
-                    def on_batch(rows: list[EntryRow]) -> None:
-                        if cancel and cancel():
-                            raise MftTreeError("cancelled")
-                        async_w.submit(rows)
-                        # 用已提交行数跳动（写线程可能略滞后）
-                        pg.emit(
-                            async_w.written,
-                            f"{tree_msg} {async_w.written}",
-                        )
-
-                    if _span_start:
-                        _span_start("drain_rows")
+                    (
+                        _rows,
+                        file_count,
+                        dir_count,
+                        total_size,
+                        total_actual_size,
+                        unrecorded_files,
+                    ) = build_entry_rows_from_compact(
+                        table,
+                        follow_reparse=follow_symlinks,
+                        progress=None,
+                        cancel=cancel,
+                        on_batch=lambda _b: None,
+                        timer=timer,
+                        on_link=on_link,
+                        consume_table=True,
+                        links_only=True,
+                    )
+                    del table
+                    _ = _rows
+                finally:
+                    if _span_end:
+                        _span_end("drain_rows")
+                meta.file_count = file_count
+                meta.dir_count = dir_count
+                meta.total_size = total_size
+                meta.actual_size_total = total_actual_size
+                meta.actual_size_recorded = (
+                    file_count == 0 or unrecorded_files < file_count
+                )
+                meta.actual_size_unrecorded = unrecorded_files
+            else:
+                with SnapshotWriter(db_path, root=meta.root) as writer:
+                    async_w = _AsyncRowWriter(writer)
+                    tree_msg = t("MFT：构建并写入", "MFT: building & writing")
                     try:
-                        (
-                            _rows,
-                            file_count,
-                            dir_count,
-                            total_size,
-                            total_actual_size,
-                            unrecorded_files,
-                        ) = build_entry_rows_from_compact(
-                            table,
-                            follow_reparse=follow_symlinks,
-                            progress=None,
-                            cancel=cancel,
-                            on_batch=on_batch,
-                            timer=timer,
-                            on_link=on_link,
-                        )
-                        del table
-                        _ = _rows
-                    finally:
-                        if _span_end:
-                            _span_end("drain_rows")
-                        # 无论成功/取消都 join，避免写线程挂在队列上
+
+                        def on_batch(rows: list) -> None:
+                            if cancel and cancel():
+                                raise MftTreeError("cancelled")
+                            async_w.submit(rows)
+                            # 用已提交行数跳动（写线程可能略滞后）
+                            pg.emit(
+                                async_w.written,
+                                f"{tree_msg} {async_w.written}",
+                            )
+
                         if _span_start:
-                            _span_start("mft_write_join")
+                            _span_start("drain_rows")
                         try:
-                            async_w.finish()
+                            (
+                                _rows,
+                                file_count,
+                                dir_count,
+                                total_size,
+                                total_actual_size,
+                                unrecorded_files,
+                            ) = build_entry_rows_from_compact(
+                                table,
+                                follow_reparse=follow_symlinks,
+                                progress=None,
+                                cancel=cancel,
+                                on_batch=on_batch,
+                                timer=timer,
+                                on_link=on_link,
+                                consume_table=True,
+                                raw_tuples=True,
+                            )
+                            del table
+                            _ = _rows
                         finally:
                             if _span_end:
-                                _span_end("mft_write_join")
+                                _span_end("drain_rows")
+                            # 无论成功/取消都 join，避免写线程挂在队列上
+                            if _span_start:
+                                _span_start("mft_write_join")
+                            try:
+                                async_w.finish()
+                            finally:
+                                if _span_end:
+                                    _span_end("mft_write_join")
 
-                    meta.file_count = file_count
-                    meta.dir_count = dir_count
-                    meta.total_size = total_size
-                    # 实际占用是否可用：一个都没采到时不能声称已采集，否则
-                    # 总量那一层会拿 0 当真实占用显示。空盘（文件数为零）算
-                    # 已采集：它确实是「采了，结果没有文件」。
-                    meta.actual_size_total = total_actual_size
-                    meta.actual_size_recorded = (
-                        file_count == 0 or unrecorded_files < file_count
-                    )
-                    meta.actual_size_unrecorded = unrecorded_files
-
-                    if _span_start:
-                        _span_start("finalize")
-                    try:
-                        pg.emit(
-                            file_count,
-                            t("MFT：建立索引", "MFT: building index"),
-                            force=True,
+                        meta.file_count = file_count
+                        meta.dir_count = dir_count
+                        meta.total_size = total_size
+                        # 实际占用是否可用：一个都没采到时不能声称已采集，否则
+                        # 总量那一层会拿 0 当真实占用显示。空盘（文件数为零）算
+                        # 已采集：它确实是「采了，结果没有文件」。
+                        meta.actual_size_total = total_actual_size
+                        meta.actual_size_recorded = (
+                            file_count == 0 or unrecorded_files < file_count
                         )
-                        writer.finalize(meta)
-                    finally:
-                        if _span_end:
-                            _span_end("finalize")
-                except Exception:
-                    # drain finally 已 join；仅异常路径下线程仍存活时再收一次
-                    try:
-                        if async_w._thread.is_alive():
-                            async_w.finish()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    raise
+                        meta.actual_size_unrecorded = unrecorded_files
+
+                        if _span_start:
+                            _span_start("finalize")
+                        try:
+                            pg.emit(
+                                file_count,
+                                t("MFT：建立索引", "MFT: building index"),
+                                force=True,
+                            )
+                            writer.finalize(meta)
+                        finally:
+                            if _span_end:
+                                _span_end("finalize")
+                    except Exception:
+                        # drain finally 已 join；仅异常路径下线程仍存活时再收一次
+                        try:
+                            if async_w._thread.is_alive():
+                                async_w.finish()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        raise
         except MftTreeError as exc:
             if str(exc) == "cancelled":
                 raise ScanCancelled() from exc
@@ -485,6 +543,18 @@ def scan_mft_to_snapshot(
             file_count,
             t("MFT：完成", "MFT: done"),
             force=True,
+        )
+
+        t_after_db = time.perf_counter()
+        db_write_s = max(0.0, t_after_db - t_after_parse)
+        meta.scan_mode = "mft"
+        meta.mft_read_s = round(clamped_read, 3)
+        meta.mft_parse_s = round(pure_parse_s, 3)
+        meta.db_write_s = round(db_write_s, 3)
+        applog.debug(
+            "MFT tree+sqlite finished"
+            f" | drive={drive_root} | files={meta.file_count} | dirs={meta.dir_count}"
+            f" | db_write_s={db_write_s:.3f} | total_mft_s={t_after_db - t_mft0:.3f}"
         )
 
         if _set_meta:

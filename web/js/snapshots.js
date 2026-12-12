@@ -4,7 +4,11 @@
 // ---- 快照列表 ----
 
 function _normPath(p) {
-  return String(p || "").replace(/\//g, "\\");
+  if (typeof normWinPathKey === "function") return normWinPathKey(p);
+  const s = String(p || "").trim().replace(/\//g, "\\");
+  if (!s) return "";
+  if (/^[a-zA-Z]:\\*$/.test(s)) return `${s.slice(0, 2).toLowerCase()}\\`;
+  return s.replace(/\\+$/, "").toLowerCase();
 }
 
 /** 置顶图钉图标（Material push_pin）。 */
@@ -137,6 +141,18 @@ function mergeSnapshotLists(managed, importedKeep) {
   return [...byContent.values()];
 }
 
+/** 卸载首帧启动骨架屏（幂等，确保绝不残留）。 */
+function hideBootSkeleton() {
+  const el = $("#bootSkeleton");
+  if (el) el.remove();
+  document.querySelectorAll(".snap-skeleton-list, .snap-skeleton").forEach((n) => {
+    try { n.remove(); } catch (_) {}
+  });
+}
+if (typeof window !== "undefined") {
+  window.hideBootSkeleton = hideBootSkeleton;
+}
+
 /**
  * 从默认目录拉取快照并刷新左侧列表。
  * 手动导入（state.importedPaths）的项会保留：若文件仍可读则更新摘要，
@@ -148,85 +164,95 @@ async function loadSnapshots(opts) {
   let folders = [];
   let loadError = "";
   try {
-    const res = await state.api.list_snapshots();
-    if (Array.isArray(res)) {
-      managed = res;
-    } else if (res && res.error) {
-      loadError = String(res.error);
-    }
-  } catch (e) {
-    loadError = String(e);
-  }
-  try {
-    if (state.api.list_snapshot_folders) {
-      const res = await state.api.list_snapshot_folders();
+    try {
+      const res = await state.api.list_snapshots();
       if (Array.isArray(res)) {
-        folders = res;
-      } else if (!loadError && res && res.error) {
+        managed = res;
+      } else if (res && res.error) {
         loadError = String(res.error);
       }
-    }
-  } catch (e) {
-    if (!loadError) loadError = String(e);
-  }
-  if (loadError && !quiet) toast(loadError, true);
-  // 合并列表里出现过、但磁盘空夹未返回的 folder 名（防御）
-  const folderSet = new Set(
-    (folders || []).map((n) => String(n || "").trim()).filter(Boolean)
-  );
-  for (const s of managed) {
-    const f = (s && s.folder) || "";
-    if (f) folderSet.add(f);
-  }
-  state.folders = [...folderSet].sort((a, b) =>
-    a.localeCompare(b, cmpLocale(), { sensitivity: "base" })
-  );
-
-  const managedKeys = new Set(managed.map((s) => _normPath(s.path)));
-
-  // 已回到默认目录的路径不再算「手动导入」
-  for (const k of Object.keys(state.importedPaths || {})) {
-    if (managedKeys.has(_normPath(k))) delete state.importedPaths[k];
-  }
-
-  const externalPaths = Object.keys(state.importedPaths || {});
-  let importedKeep = [];
-  if (externalPaths.length && state.api.read_snapshot_infos) {
-    try {
-      const res = await state.api.read_snapshot_infos(externalPaths);
-      importedKeep = (res && res.items) || [];
-      const ok = new Set(importedKeep.map((s) => _normPath(s.path)));
-      const next = {};
-      for (const s of importedKeep) next[_normPath(s.path)] = true;
-      // 读失败（文件挪走/损坏）的导入标记清掉
-      for (const p of externalPaths) {
-        if (!ok.has(_normPath(p))) delete state.importedPaths[p];
-      }
-      state.importedPaths = next;
     } catch (e) {
-      importedKeep = state.snapshots.filter(
-        (s) =>
-          state.importedPaths[_normPath(s.path)] &&
-          !managedKeys.has(_normPath(s.path))
-      );
+      loadError = String(e);
     }
+    try {
+      if (state.api.list_snapshot_folders) {
+        const res = await state.api.list_snapshot_folders();
+        if (Array.isArray(res)) {
+          folders = res;
+        } else if (!loadError && res && res.error) {
+          loadError = String(res.error);
+        }
+      }
+    } catch (e) {
+      if (!loadError) loadError = String(e);
+    }
+    if (loadError && !quiet) toast(loadError, true);
+    // 合并列表里出现过、但磁盘空夹未返回的 folder 名（防御）
+    const folderSet = new Set(
+      (folders || []).map((n) => String(n || "").trim()).filter(Boolean)
+    );
+    for (const s of managed) {
+      const f = (s && s.folder) || "";
+      if (f) folderSet.add(f);
+    }
+    state.folders = [...folderSet].sort((a, b) =>
+      a.localeCompare(b, cmpLocale(), { sensitivity: "base" })
+    );
+
+    const managedKeys = new Set(managed.map((s) => _normPath(s.path)));
+
+    // 已回到默认目录的路径不再算「手动导入」
+    for (const k of Object.keys(state.importedPaths || {})) {
+      if (managedKeys.has(_normPath(k))) delete state.importedPaths[k];
+    }
+
+    // state.importedPaths 按规范键存原始路径字符串（兼容历史布尔值），避免把小写路径发给后端
+    const externalEntries = Object.entries(state.importedPaths || {});
+    const externalPaths = externalEntries.map(([k, v]) =>
+      typeof v === "string" && v ? v : k
+    );
+    let importedKeep = [];
+    if (externalPaths.length && state.api.read_snapshot_infos) {
+      try {
+        const res = await state.api.read_snapshot_infos(externalPaths);
+        importedKeep = (res && res.items) || [];
+        const ok = new Set(importedKeep.map((s) => _normPath(s.path)));
+        const next = {};
+        for (const s of importedKeep) {
+          if (s && s.path) next[_normPath(s.path)] = s.path;
+        }
+        // 读失败（文件挪走/损坏）的导入标记清掉
+        for (const [k] of externalEntries) {
+          if (!ok.has(_normPath(k))) delete state.importedPaths[k];
+        }
+        state.importedPaths = next;
+      } catch (e) {
+        importedKeep = state.snapshots.filter(
+          (s) =>
+            state.importedPaths[_normPath(s.path)] &&
+            !managedKeys.has(_normPath(s.path))
+        );
+      }
+    }
+
+    // 导入项若与默认目录内容指纹相同，丢掉导入标记（避免刷新后又冒出来）
+    const managedContent = new Set(managed.map(contentKeyOf).filter(Boolean));
+    importedKeep = importedKeep.filter((s) => {
+      const ck = contentKeyOf(s);
+      if (ck && managedContent.has(ck)) {
+        delete state.importedPaths[_normPath(s.path)];
+        return false;
+      }
+      return true;
+    });
+
+    state.snapshots = mergeSnapshotLists(managed, importedKeep);
+    renderSnapshotList();
+    updatePickers();
+    return loadError ? null : managed.length;
+  } finally {
+    hideBootSkeleton();
   }
-
-  // 导入项若与默认目录内容指纹相同，丢掉导入标记（避免刷新后又冒出来）
-  const managedContent = new Set(managed.map(contentKeyOf).filter(Boolean));
-  importedKeep = importedKeep.filter((s) => {
-    const ck = contentKeyOf(s);
-    if (ck && managedContent.has(ck)) {
-      delete state.importedPaths[_normPath(s.path)];
-      return false;
-    }
-    return true;
-  });
-
-  state.snapshots = mergeSnapshotLists(managed, importedKeep);
-  renderSnapshotList();
-  updatePickers();
-  return loadError ? null : managed.length;
 }
 
 /** 用户点击刷新：重扫默认目录，保留手动导入。 */
@@ -301,7 +327,7 @@ function showImportResultDialog({ added, dups, fails }) {
 async function importSnapshots() {
   let pick;
   try {
-    pick = await state.api.choose_snapshot_files();
+    pick = await state.api.choose_snapshot_files({ title: t("pathPickerImportTitle") });
   } catch (e) {
     toast(String(e), true);
     return;
@@ -347,7 +373,7 @@ async function importSnapshots() {
       }
       continue;
     }
-    state.importedPaths[pathKey] = true;
+    state.importedPaths[pathKey] = s.path || pathKey;
     state.snapshots.push(s);
     byPath.add(pathKey);
     if (ck) byContent.add(ck);
@@ -398,6 +424,27 @@ function flashSnapshot(path, ms = 3000) {
   }, ms);
 }
 
+/** 定位并高亮左侧列表中的指定快照（若所在文件夹折叠则自动展开）。 */
+async function locateSnapshotInList(path) {
+  if (!path) return false;
+  const targetKey = _normPath(path);
+  let snap = (state.snapshots || []).find((x) => x && _normPath(x.path) === targetKey);
+  if (!snap) {
+    await loadSnapshots({ quiet: true });
+    snap = (state.snapshots || []).find((x) => x && _normPath(x.path) === targetKey);
+  }
+  if (!snap) return false;
+  const folder = snap.folder || "";
+  if (isFolderCollapsed(folder)) {
+    state.folderCollapsed[folder] = false;
+  }
+  flashSnapshot(snap.path, 3000);
+  return true;
+}
+if (typeof window !== "undefined") {
+  window.locateSnapshotInList = locateSnapshotInList;
+}
+
 /** 按 folder 分组；folder 空串 = 未归类。 */
 function groupSnapshotsByFolder(ordered) {
   const map = new Map(); // folder → snapshots[]
@@ -415,10 +462,11 @@ function groupSnapshotsByFolder(ordered) {
 
 function isFolderCollapsed(name) {
   const key = name || "";
-  // 未归类默认展开，其他文件夹默认折叠
-  if (key === "") return false;
   const collapsed = state.folderCollapsed[key];
-  return collapsed === undefined ? true : !!collapsed;
+  // 未归类默认展开（undefined 时返回 false），其他文件夹默认折叠（undefined 时返回 true）；
+  // 一旦用户点击过则按 !!collapsed 返回。
+  if (collapsed === undefined) return key !== "";
+  return !!collapsed;
 }
 
 function toggleFolderCollapsed(name) {
@@ -427,12 +475,47 @@ function toggleFolderCollapsed(name) {
   renderSnapshotList();
 }
 
+function _sameSnapRoot(a, b) {
+  const ka = _normPath(a);
+  const kb = _normPath(b);
+  return !!ka && ka === kb;
+}
+
+/**
+ * 评估快照 s 与顶部已选「基准/当前」是否可对比（同扫描根校验）。
+ * 不可对比时返回清晰提示文案，否则返回 ""。
+ */
+function getSnapshotIncomparableReason(s) {
+  if (!s || !s.path) return "";
+  const oldSnap = state.oldPath && typeof snapByPath === "function" ? snapByPath(state.oldPath) : null;
+  const newSnap = state.newPath && typeof snapByPath === "function" ? snapByPath(state.newPath) : null;
+  if (!oldSnap && !newSnap) return "";
+  const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
+  if ((oldSnap && same(s.path, oldSnap.path)) || (newSnap && same(s.path, newSnap.path))) {
+    return "";
+  }
+  const refSnap = oldSnap || newSnap;
+  if (refSnap && !_sameSnapRoot(s.root, refSnap.root)) {
+    return s.root && refSnap.root
+      ? t("snapIncompatibleWithRole", s.root, refSnap.root)
+      : t("snapIncompatibleRoot");
+  }
+  if (oldSnap && newSnap && !_sameSnapRoot(s.root, newSnap.root)) {
+    return s.root && newSnap.root
+      ? t("snapIncompatibleWithRole", s.root, newSnap.root)
+      : t("snapIncompatibleRoot");
+  }
+  return "";
+}
+
 /** 构建单条快照 DOM；展示顺序：路径 → 时间 → 备注 → 元信息 → 操作。 */
 function buildSnapEl(s, pins) {
-  const isOld = s.path === state.oldPath;
-  const isNew = s.path === state.newPath;
+  const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
+  const isOld = !!(state.oldPath && same(s.path, state.oldPath));
+  const isNew = !!(state.newPath && same(s.path, state.newPath));
   const isFlash = !!_flashSnapPath && _normPath(s.path) === _flashSnapPath;
   const isPinned = !!(pins && pins.has(_normPath(s.path)));
+  const incompatReason = !isOld && !isNew ? getSnapshotIncomparableReason(s) : "";
 
   const el = document.createElement("div");
   el.className =
@@ -440,8 +523,13 @@ function buildSnapEl(s, pins) {
     (isOld ? " sel-old" : "") +
     (isNew ? " sel-new" : "") +
     (isFlash ? " snap-flash" : "") +
-    (isPinned ? " is-pinned" : "");
+    (isPinned ? " is-pinned" : "") +
+    (incompatReason ? " is-incomparable" : "");
   el.dataset.path = s.path;
+  if (incompatReason) {
+    el.title = incompatReason;
+    el.dataset.incomparable = "1";
+  }
 
   const role =
     (isOld ? `<span class="snap-role old-c">${t("snapRoleBase")}</span>` : "") +
@@ -450,6 +538,17 @@ function buildSnapEl(s, pins) {
   const zipTag = s.compressed
     ? `<span class="snap-zip" title="${escapeHtml(fmtBytes(s.file_size || 0))}">${t("tagCompressed")}</span>`
     : "";
+  const rawRunId = Number(s.schedule_run_id);
+  const hasRunId = Number.isInteger(rawRunId) && rawRunId > 0;
+  const autoSrc = String(s.auto_source || s.trigger_kind || "").trim().toLowerCase();
+  const isLegacyAuto =
+    !hasRunId &&
+    (autoSrc === "time" || autoSrc === "free_below" || autoSrc === "threshold" || autoSrc === "schedule");
+  const autoTag = hasRunId
+    ? `<button type="button" class="snap-auto-tag is-link" data-act="sched-run" data-run-id="${rawRunId}" title="${escapeHtml(t("snapAutoRunTitle", rawRunId))}">${escapeHtml(t("snapAutoRunTag", rawRunId))}</button>`
+    : isLegacyAuto
+    ? `<span class="snap-auto-tag" title="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
+    : "";
   // 快照格式版本：做成与压缩标签同款的小徽章，结束右对齐、悬停只说明版本。
   const verNum = Number(s.format_version) || 0;
   const verTag = verNum > 0
@@ -457,8 +556,8 @@ function buildSnapEl(s, pins) {
     : "";
   const noteText = (s.note || "").trim();
   const noteLine = noteText
-    ? `<div class="snap-note" data-act="note" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(noteText)}</div>`
-    : `<div class="snap-note snap-note-empty" data-act="note" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(t("notePlaceholder"))}</div>`;
+    ? `<div class="snap-note" data-act="note" role="button" tabindex="0" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(noteText)}</div>`
+    : `<div class="snap-note snap-note-empty" data-act="note" role="button" tabindex="0" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(t("notePlaceholder"))}</div>`;
   // 顺序：扫描路径 → 备注 → 相对时间 + 剩余空间 → 创建时间 + 文件数量与大小 → 操作
   const freeText = s.free_size > 0
     ? `${t("freeLabel")} ${fmtBytes(s.free_size)}`
@@ -469,7 +568,7 @@ function buildSnapEl(s, pins) {
     ` title="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
     ` aria-pressed="${isPinned ? "true" : "false"}">${_PIN_ICON}</button>`;
   el.innerHTML = `
-    <div class="snap-root"><span class="snap-root-main">${escapeHtml(s.root)}${role}${zipTag}</span>${verTag}${pinBtn}</div>
+    <div class="snap-root"><span class="snap-root-main"><span class="snap-root-path">${escapeHtml(s.root)}</span>${role}${autoTag}${zipTag}</span><span class="snap-root-side">${verTag}${pinBtn}</span></div>
     ${noteLine}
     <div class="snap-time"><span class="snap-ago">${fmtAgo(s.scanned_at)}</span> <span class="snap-free">${freeText}</span></div>
     <div class="snap-meta">${fmtTime(s.scanned_at)} · ${t("filesN", (s.file_count || 0).toLocaleString())}占 ${fmtBytes(snapshotDisplaySize(s))}</div>
@@ -497,6 +596,13 @@ function buildSnapEl(s, pins) {
       e.stopPropagation();
       editSnapshotNote(s);
     };
+    btn.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        editSnapshotNote(s);
+      }
+    };
   });
   const moveBtn = el.querySelector('[data-act="move"]');
   if (moveBtn) {
@@ -513,11 +619,23 @@ function buildSnapEl(s, pins) {
       toggleSnapshotPin(s.path);
     };
   }
+  const autoRunBtn = el.querySelector('[data-act="sched-run"]');
+  if (autoRunBtn) {
+    autoRunBtn.onclick = (e) => {
+      e.stopPropagation();
+      const rid = Number(autoRunBtn.getAttribute("data-run-id")) || 0;
+      if (rid > 0 && typeof openScheduleHistory === "function") {
+        openScheduleHistory(rid);
+      }
+    };
+  }
   return { el, isFlash };
 }
 
 function renderSnapshotList() {
+  hideBootSkeleton();
   const list = $("#snapshotList");
+  if (!list) return;
   list.innerHTML = "";
   if (state.snapshots.length === 0 && !(state.folders && state.folders.length)) {
     list.innerHTML = `<div class="side-empty">${t("noSnapshots")}</div>`;
@@ -558,7 +676,7 @@ function renderSnapshotList() {
         ? t("folderUnfiled")
         : fname;
     head.innerHTML = `
-      <button type="button" class="snap-folder-toggle" data-act="toggle" title="">
+      <button type="button" class="snap-folder-toggle" data-act="toggle" aria-expanded="${collapsed ? "false" : "true"}" title="">
         <span class="snap-folder-caret">${caret}</span>
         <span class="snap-folder-name">${escapeHtml(label)}</span>
         <span class="snap-folder-count">${escapeHtml(t("folderCount", items.length))}</span>
@@ -824,8 +942,9 @@ function openMoveFolderDialog(s) {
         return;
       }
       const newPath = res && res.path ? res.path : prevPath;
-      if (state.oldPath === prevPath) state.oldPath = newPath;
-      if (state.newPath === prevPath) state.newPath = newPath;
+      const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
+      if (same(state.oldPath, prevPath)) state.oldPath = newPath;
+      if (same(state.newPath, prevPath)) state.newPath = newPath;
       if (state.importedPaths[_normPath(prevPath)]) {
         delete state.importedPaths[_normPath(prevPath)];
         // 移入默认目录管理范围，不再算导入
@@ -839,13 +958,14 @@ function openMoveFolderDialog(s) {
 /** 文件夹重命名后，用「旧路径集合」对齐仍选中的快照（按文件名）。 */
 function _remapSelectionAfterMove(oldPathSet) {
   if (!oldPathSet || !oldPathSet.size) return;
+  const normSet = new Set([...oldPathSet].map(_normPath));
   const byBase = new Map();
   for (const s of state.snapshots) {
     const base = String(s.path || "").replace(/^.*[\\/]/, "");
     if (base) byBase.set(base.toLowerCase(), s.path);
   }
   const mapOne = (p) => {
-    if (!p || !oldPathSet.has(p)) return p;
+    if (!p || !normSet.has(_normPath(p))) return p;
     const base = String(p).replace(/^.*[\\/]/, "").toLowerCase();
     return byBase.get(base) || p;
   };
@@ -911,8 +1031,9 @@ async function deleteSnapshotFolder(name, itemCount) {
   // 夹内快照若正被选中/对比，先记下以便清掉
   const inFolder = state.snapshots.filter((s) => (s.folder || "") === name);
   const paths = new Set(inFolder.map((s) => s.path));
+  const pathKeys = new Set(inFolder.map((s) => _normPath(s.path)));
   const hitCompare =
-    paths.has(state.oldPath) || paths.has(state.newPath);
+    pathKeys.has(_normPath(state.oldPath)) || pathKeys.has(_normPath(state.newPath));
 
   let res;
   try {
@@ -929,8 +1050,8 @@ async function deleteSnapshotFolder(name, itemCount) {
     toast(t("folderDeleteFailed", res.error), true);
     return;
   }
-  if (paths.has(state.oldPath)) state.oldPath = "";
-  if (paths.has(state.newPath)) state.newPath = "";
+  if (pathKeys.has(_normPath(state.oldPath))) state.oldPath = "";
+  if (pathKeys.has(_normPath(state.newPath))) state.newPath = "";
   for (const p of paths) delete state.importedPaths[_normPath(p)];
   if (deleteSnapshots) unpinSnapshots([...paths]);
   if (state.compared && hitCompare) resetCompareView();
@@ -1082,9 +1203,10 @@ async function deleteSnapshot(path) {
     return;
   }
   // 被删的快照若正参与对比，结果树已成无源之水，清掉回到空态。
-  const inCompare = path === state.oldPath || path === state.newPath;
-  if (state.oldPath === path) state.oldPath = "";
-  if (state.newPath === path) state.newPath = "";
+  const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
+  const inCompare = same(path, state.oldPath) || same(path, state.newPath);
+  if (same(state.oldPath, path)) state.oldPath = "";
+  if (same(state.newPath, path)) state.newPath = "";
   delete state.importedPaths[_normPath(path)];
   unpinSnapshots([path]);
   if (state.compared && inCompare) resetCompareView();
@@ -1097,6 +1219,7 @@ async function deleteSnapshot(path) {
 /** 清空对比结果区域，回到初始空态（快照列表不动）。 */
 function resetCompareView() {
   if (typeof clearTreeSelection === "function") clearTreeSelection();
+  if (typeof clearSessionDeleted === "function") clearSessionDeleted();
   state.compared = false;
   state.treeMode = "compare";
   state.compareRoot = "";
@@ -1115,8 +1238,26 @@ function resetCompareView() {
     state.searchPreheat = "idle";
     state.searchPreheatKey = "";
   }
+  state.searchIncludeUnchanged = false;
   clearTreeSearch();
   $("#summaryBar").classList.add("hidden");
+  const fbRow = $("#sizeFallbackRow");
+  if (fbRow) fbRow.classList.add("hidden");
+  const fbNote = $("#sizeFallbackNote");
+  if (fbNote) {
+    fbNote.textContent = "";
+    fbNote.classList.add("hidden");
+  }
+  const srcHint = $("#sizeSourceHint");
+  if (srcHint) {
+    srcHint.classList.add("hidden");
+    srcHint.classList.remove("is-fallback");
+    srcHint.removeAttribute("title");
+  }
+  const sortMenu = $("#sortMenu");
+  if (sortMenu) sortMenu.classList.add("hidden");
+  const filterMenu = $("#filterMenu");
+  if (filterMenu) filterMenu.classList.add("hidden");
   $("#skipWarn").classList.add("hidden");
   $("#tree").innerHTML = "";
   $("#emptyState").classList.remove("hidden");

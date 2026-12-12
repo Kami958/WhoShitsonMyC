@@ -1,31 +1,22 @@
 """打包脚本 —— 产出带版本号的单文件版：
 
-  dist/wsmc-v{version}.exe       # 默认（不含 AI；当前产品策略）
-  dist/wsmc-ai-v{version}.exe    # python build.py --with-ai（仅维护/实验）
-
-当前默认**不**主动提供 AI 发行版：``python build.py`` 始终打主线。
-``--with-ai`` 仍保留在脚本里，便于以后按 ``assets/docs/ai-reenable.md`` 重新接入；
-日常开发与发布不要依赖它。
+  dist/wsmc-v{version}.exe
 
 依赖系统已安装的 WebView2 运行时；缺失时程序启动会弹窗引导安装。
 打包成功后会删掉 build/ 与 *.spec 中间产物，只保留 dist/。
 
 用法：
     python build.py
-    # python build.py --with-ai   # 默认关闭；重新接入 AI 时再使用
 """
 
 from __future__ import annotations
 
-import argparse
 import os
 import shutil
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-# APP_NAME = "WhoShitsOnMyC"
-#改为缩写
 APP_NAME = "wsmc"
 
 # 与 version.py 保持一致；真正进程序的版本由 app 直接 import version。
@@ -51,6 +42,13 @@ _EXCLUDES = [
     "gevent",
     "geventwebsocket",
     "greenlet",
+    # 非必需第三方 HTTP 栈（检查更新走 stdlib urllib）
+    "httpx",
+    "httpcore",
+    "h11",
+    "anyio",
+    "sniffio",
+    "certifi",
     # GUI 无关（界面是 WebView2）
     "tkinter",
     "_tkinter",
@@ -72,78 +70,26 @@ _EXCLUDES = [
     "pdb",
     "lib2to3",
     "xmlrpc",
-    # pywebview 其它平台后端（Windows 只用 edgechromium/winforms）
-    "webview.platforms.cocoa",
-    "webview.platforms.gtk",
-    "webview.platforms.qt",
-    "webview.platforms.android",
-    "webview.platforms.cef",
-    "webview.platforms.mshtml",
+    # 已替换为纯 Win32 + WebView2 原生外壳，彻底剔除 pywebview / pythonnet / .NET 桥接链
+    "webview",
+    "pythonnet",
+    "clr",
+    "clr_loader",
+    "bottle",
+    "proxy_tools",
+    "cffi",
+    "pycparser",
+    "typing_extensions",
 ]
-
-# 主线包排除 AI 模块与仅 AI 使用的 httpx 栈（前端 js 仍可存在，靠 list_modules 门控）
-_AI_EXCLUDES = [
-    "modules.ai",
-    "modules.ai.config",
-    "modules.ai.client",
-    "modules.ai.prompts",
-    "modules.ai.service",
-    "modules.ai.service_pkg",
-    "modules.ai.packing",
-    "modules.ai.tools",
-    "httpx",
-    "httpcore",
-    "h11",
-    "anyio",
-    "sniffio",
-    "certifi",
-]
-
-
-def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Build WhoShitsOnMyC single-file exe")
-    p.add_argument(
-        "--with-ai",
-        action="store_true",
-        help=(
-            "Include experimental AI module (wsmc-ai-v*.exe). "
-            "Disabled by product policy; see assets/docs/ai-reenable.md"
-        ),
-    )
-    return p.parse_args(argv)
-
-
-def _prepare_web_datas(*, with_ai: bool) -> tuple[str, list[str]]:
-    """准备打进包的 web 资源。
-
-    主线（无 AI）排除 AI 专用前端依赖（``web/js/ai-vendor``），避免带上
-    marked / DOMPurify。含 AI 包原样打包整个 ``web/``。
-    返回 ``(datas 源路径, 临时目录列表，构建后需清理)``。
-    """
-    web_src = os.path.join(ROOT, "web")
-    if with_ai:
-        return web_src, []
-
-    import tempfile
-
-    tmp = tempfile.mkdtemp(prefix="wsmc-web-main-")
-    for root, dirs, files in os.walk(web_src):
-        rel = os.path.relpath(root, web_src)
-        rel_posix = os.path.normpath(rel).replace("\\", "/")
-        if rel_posix == "js/ai-vendor" or rel_posix.startswith("js/ai-vendor/"):
-            dirs[:] = []
-            continue
-        if "ai-vendor" in dirs and os.path.basename(root) == "js":
-            dirs.remove("ai-vendor")
-        dest_dir = tmp if rel == "." else os.path.join(tmp, rel)
-        os.makedirs(dest_dir, exist_ok=True)
-        for name in files:
-            shutil.copy2(os.path.join(root, name), os.path.join(dest_dir, name))
-    return tmp, [tmp]
 
 
 def _build_common(excludes: list[str], *, web_src: str | None = None) -> list[str]:
     web_path = web_src or os.path.join(ROOT, "web")
+    web_v2_path = os.path.join(ROOT, "web_v2")
+    web_shared_path = os.path.join(ROOT, "web_shared")
+    wv2_loader = os.path.join(
+        ROOT, "assets", "webview2", "win-x64", "WebView2Loader.dll"
+    )
     common = [
         "--noconfirm",
         "--windowed",
@@ -153,6 +99,12 @@ def _build_common(excludes: list[str], *, web_src: str | None = None) -> list[st
         "--add-data", f"{web_path};web",
         "--add-data", "logo.ico;.",
     ]
+    if os.path.isdir(web_v2_path):
+        common.extend(("--add-data", f"{web_v2_path};web_v2"))
+    if os.path.isdir(web_shared_path):
+        common.extend(("--add-data", f"{web_shared_path};web_shared"))
+    if os.path.isfile(wv2_loader):
+        common.extend(("--add-data", f"{wv2_loader};assets/webview2/win-x64"))
     for mod in excludes:
         common.extend(("--exclude-module", mod))
     return common
@@ -206,12 +158,10 @@ def _ensure_conda_dll_path() -> None:
             print(f"  {d}")
 
 
-def _rename_with_version(*, with_ai: bool = False) -> str:
-    """把 dist/wsmc.exe 改成带版本后缀；返回最终文件名。"""
+def _rename_with_version() -> str:
+    """把 dist 下的原始 exe 改成带版本后缀；返回最终文件名。"""
     raw_exe = os.path.join(DIST_DIR, f"{APP_NAME}.exe")
-    basename = (
-        f"{APP_NAME}-ai-v{APP_VERSION}" if with_ai else f"{APP_NAME}-v{APP_VERSION}"
-    )
+    basename = f"{APP_NAME}-v{APP_VERSION}"
     versioned_exe = os.path.join(DIST_DIR, f"{basename}.exe")
 
     if not os.path.isfile(raw_exe):
@@ -232,49 +182,37 @@ def _rename_with_version(*, with_ai: bool = False) -> str:
     return f"{basename}.exe"
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = _parse_args(argv)
+def _ensure_free_threaded_python() -> None:
+    """正式打包必须使用 Python 3.14+ 无锁（free-threaded）解释器，确保 MFT 多线程解析满速运行。"""
+    gil_fn = getattr(sys, "_is_gil_enabled", None)
+    gil_enabled = True if gil_fn is None else bool(gil_fn())
+    if sys.version_info < (3, 14) or gil_enabled:
+        sys.exit(
+            "打包终止：当前 Python 解释器不是 Python 3.14+ 无锁（free-threaded）环境，"
+            f"版本={sys.version.split()[0]}，GIL={'开启' if gil_enabled else '关闭'}。\n"
+            "请切换到 Python 3.14t 无锁环境后再执行 build.py。"
+        )
+
+
+def main() -> None:
+    _ensure_free_threaded_python()
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
         sys.exit("未找到 PyInstaller，请先执行：pip install pyinstaller")
 
-    # 默认永远主线无 AI；--with-ai 仅供重新接入实验包（见 ai-reenable.md）。
-    with_ai = bool(args.with_ai)
-    if with_ai:
-        print(
-            "==> 注意：当前产品默认不发 AI 包；"
-            "--with-ai 仅供维护/实验（见 assets/docs/ai-reenable.md）"
-        )
-
-    excludes = list(_EXCLUDES)
-    if not with_ai:
-        excludes.extend(_AI_EXCLUDES)
-        print(
-            f"==> 打包主线版 v{APP_VERSION}（不含 AI；依赖系统 WebView2）..."
-        )
-    else:
-        print(
-            f"==> 打包 AI 版 v{APP_VERSION}（含实验 AI；依赖系统 WebView2）..."
-        )
-
+    print(f"==> 打包图形界面版 v{APP_VERSION}（依赖系统 WebView2）...")
     _ensure_conda_dll_path()
-    web_src, tmp_dirs = _prepare_web_datas(with_ai=with_ai)
-    if not with_ai:
-        print("==> 主线：已排除 web/js/ai-vendor（Markdown 渲染库）")
-    common = _build_common(excludes, web_src=web_src)
+    common = _build_common(list(_EXCLUDES))
     cmd = [sys.executable, "-m", "PyInstaller", *common, "app.py"]
     try:
         # 继承已补齐 PATH 的环境，避免子进程丢 conda Library/bin。
         subprocess.run(cmd, cwd=ROOT, check=True, env=os.environ.copy())
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)
-    finally:
-        for d in tmp_dirs:
-            shutil.rmtree(d, ignore_errors=True)
 
     _cleanup_intermediates()
-    final_name = _rename_with_version(with_ai=with_ai)
+    final_name = _rename_with_version()
     print(f"完成 -> dist/{final_name}")
 
 
