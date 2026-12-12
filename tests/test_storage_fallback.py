@@ -324,6 +324,6 @@ def test_settings_dict_normal_structure_unchanged():
         "settings_path",
         "lang",
         "theme",
-        "ai",
     ):
         assert key in settings
+    assert "ai" not in settings

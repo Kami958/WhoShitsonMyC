@@ -95,6 +95,22 @@ class Entry:
     actual_size: int | None = None
 
 
+def parse_schedule_run_id(raw: object) -> int | None:
+    """将快照元数据中的 schedule_run_id 规范为正整数或 None。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
 @dataclass(slots=True)
 class SnapshotMeta:
     """一份快照的元信息（对应 SQLite ``meta`` 表 / ``.dbz`` 内 ``meta.json``）。
@@ -131,6 +147,16 @@ class SnapshotMeta:
     actual_size_total: int = 0
     actual_size_recorded: bool = False
     actual_size_unrecorded: int = 0
+    # 触发来源：""=手动扫描，"time"=定时计划，"free_below"=空间低于阈值
+    trigger_kind: str = ""
+    # 计划任务递增执行编号（对应 schedule_history.json 的 run_id）；手动/旧快照为 None
+    schedule_run_id: int | None = None
+    # 本次扫描运行期统计（仅内存传递，不落盘入快照库）
+    scan_mode: str = ""
+    mft_read_s: float = 0.0
+    mft_parse_s: float = 0.0
+    db_write_s: float = 0.0
+    walk_s: float = 0.0
 
 
 class ChangeKind(enum.Enum):

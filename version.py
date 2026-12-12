@@ -6,15 +6,18 @@ from __future__ import annotations
 
 import re
 
-__version__ = "1.2.0"
+__version__ = "1.2.5"
 
-# GitHub 仓库（检查更新 / 发布页）
+# GitHub 仓库（检查更新 / 发布页 / 问题反馈）
 GITHUB_OWNER = "Kami958"
 GITHUB_REPO = "WhoShitsonMyC"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+GITHUB_ISSUES_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/issues"
 GITHUB_LATEST_API = (
     f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 )
+# 官方匿名反馈接收端点（可通过环境变量 WSMC_FEEDBACK_ENDPOINT 覆盖）
+FEEDBACK_API_URL = "https://whoshitsonmyc.com/api/feedback"
 
 
 def normalize_version(raw: str | None) -> str:

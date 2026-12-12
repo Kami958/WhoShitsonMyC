@@ -8,12 +8,13 @@ from .classify import (
     _SideRow,
     _child_path,
     _classify,
+    _conn_version,
     _propagate_ancestors,
     _read_side_link_ids,
     _size_of,
     _subtree_mark_id_sets,
 )
-from .children import _find_dir_id, _has_children, _merge_child_nodes
+from .children import _find_dir_id, _has_children, _merge_child_nodes, _norm_root
 import os
 from ..i18n import t
 
@@ -220,3 +221,82 @@ class DiffNodeMixin:
                   f"Folder does not exist in either snapshot: {path}")
             )
         return ids
+
+    def _lookup_rel_size_in_conn(self, conn, rel_parts: list[str]) -> int | None:
+        """在单侧快照连接中按路径段 O(depth) 查找文件或目录的已汇总大小。"""
+        root_row = conn.execute(
+            "SELECT id, size"
+            + (", actual_size" if _conn_version(conn) >= 6 else "")
+            + " FROM entries WHERE parent_id IS NULL"
+        ).fetchone()
+        if not root_row:
+            return None
+        has_actual = _conn_version(conn) >= 6
+        if not rel_parts:
+            sz = int(root_row[1] or 0)
+            act = None if (not has_actual or root_row[2] is None) else int(root_row[2])
+            return act if (self._size_source == "actual" and act is not None) else sz
+
+        pid = int(root_row[0])
+        last_idx = len(rel_parts) - 1
+        cols = "id, size, actual_size" if has_actual else "id, size"
+        for idx, seg in enumerate(rel_parts):
+            is_last = idx == last_idx
+            sql_exact = (
+                f"SELECT {cols} FROM entries WHERE parent_id = ? AND name = ?"
+                + ("" if is_last else " AND is_dir = 1")
+            )
+            row = conn.execute(sql_exact, (pid, seg)).fetchone()
+            if row is None:
+                # Windows 路径大小写不敏感回退
+                sql_scan = (
+                    f"SELECT name, {cols} FROM entries WHERE parent_id = ?"
+                    + ("" if is_last else " AND is_dir = 1")
+                )
+                target_cf = seg.casefold()
+                for cand in conn.execute(sql_scan, (pid,)):
+                    if str(cand[0] or "").casefold() == target_cf:
+                        row = cand[1:]
+                        break
+            if row is None:
+                return None
+            if is_last:
+                sz = int(row[1] or 0)
+                act = None if (not has_actual or row[2] is None) else int(row[2])
+                return act if (self._size_source == "actual" and act is not None) else sz
+            pid = int(row[0])
+        return None
+
+    def lookup_path_size(self, abs_or_rel_path: str) -> int | None:
+        """按绝对路径或相对扫描根路径秒查当前活跃快照中的精确汇总大小。
+
+        优先查最新侧快照（``self._new``），若缺失再回退旧侧快照；
+        路径不在当前扫描根之内或快照中未收录时返回 ``None``。
+        """
+        raw = str(abs_or_rel_path or "").strip()
+        if not raw:
+            return None
+        root = str(self.new_meta.root or self.old_meta.root or "").strip()
+        rel = raw
+        if os.path.isabs(raw):
+            if not root:
+                return None
+            norm_root = _norm_root(root)
+            norm_abs = os.path.normcase(os.path.normpath(raw))
+            if norm_abs == norm_root:
+                rel = ""
+            else:
+                prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+                if not norm_abs.startswith(prefix):
+                    return None
+                rel = os.path.normpath(raw)[len(prefix):]
+        rel_clean = rel.replace("/", "\\").strip("\\")
+        parts = [p for p in rel_clean.split("\\") if p and p != "."]
+        for conn in (self._new, self._old):
+            try:
+                hit = self._lookup_rel_size_in_conn(conn, parts)
+            except Exception:
+                hit = None
+            if hit is not None:
+                return hit
+        return None

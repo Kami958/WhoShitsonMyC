@@ -43,6 +43,8 @@ from core.store import (
     set_pinned_snapshots,
     set_scan_workers,
     set_snapshot_dir,
+    set_snapshot_order,
+    set_snapshot_sort,
     set_theme,
     set_use_mft,
     set_search_memory_index,
@@ -61,6 +63,7 @@ def _isolate_settings(tmp_path, monkeypatch):
     """所有用例把应用数据根指到 tmp，避免读写真实 settings.yaml。"""
     monkeypatch.setattr(store, "_app_base_dir", lambda: str(tmp_path))
     store._data_wiped = False
+    store._settings_wsmc_version = ""
     store._use_mft = True
     store._compress_snapshots = True
     store._search_memory_index = True
@@ -74,6 +77,9 @@ def _isolate_settings(tmp_path, monkeypatch):
     store._theme = "light"
     store._snapshot_dir = ""
     store._delete_blacklist = []
+    store._pinned_snapshots = []
+    store._snapshot_order = []
+    store._snapshot_sort = "time-desc"
     yield
 
 
@@ -301,18 +307,22 @@ def test_dev_tools_setting_roundtrip():
     assert get_dev_tools() is False
 
 
-def test_update_badge_setting_roundtrip():
-    """新版本提示开关：默认开，关掉后写盘与重载都要保持关。"""
-    from core.store import get_update_badge
-
-    assert get_update_badge() is True
-    assert apply_settings({"update_badge": False}).get("update_badge") is False
-    assert get_update_badge() is False
-    assert "update_badge: false" in open(store.settings_path(), encoding="utf-8").read()
-    store._apply_loaded(store._load_settings_yaml(store.settings_path()))
-    assert get_update_badge() is False
-    apply_settings({"update_badge": True})
-    assert get_update_badge() is True
+def test_legacy_update_badge_ignored_silently():
+    """旧配置文件残留 update_badge 时应静默忽略，且保存后不再写回该键。"""
+    apply_settings({"auto_check_updates": True})
+    path = store.settings_path()
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    text = text.replace(
+        "  auto_check_updates: true",
+        "  auto_check_updates: true\n  update_badge: false",
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    store._apply_loaded(store._load_settings_yaml(path))
+    res = apply_settings({"update_badge": False, "auto_check_updates": True})
+    assert "update_badge" not in res
+    assert "update_badge" not in open(path, encoding="utf-8").read()
 
 
 def test_perf_prompt_setting_roundtrip():
@@ -407,7 +417,7 @@ def test_yaml_roundtrip_helpers(tmp_path):
     assert "log_to_file" not in raw
     loaded = _load_settings_yaml(path)
     assert "persist" not in loaded
-    # common / ai 同为顶层节；值先是字符串，类型在 _apply_loaded 转
+    # common 为顶层节；值先是字符串，类型在 _apply_loaded 转
     common = loaded["common"]
     assert common["scan_workers"] == "6"
     assert common["compress_snapshots"] == "false"
@@ -420,7 +430,7 @@ def test_yaml_roundtrip_helpers(tmp_path):
     assert common["lang"] == "zh"
     assert common["theme"] == "light"
     assert common["snapshot_dir"] == os.path.abspath(custom)
-    assert isinstance(loaded.get("ai"), dict)
+    assert "ai" not in loaded
     _apply_loaded(loaded)
     assert get_scan_workers() == 6
     assert get_compress_snapshots() is False
@@ -699,7 +709,9 @@ def test_apply_loaded_partial_keeps_missing_keys():
 
 
 def test_delete_blacklist_roundtrip_and_apply(tmp_path):
-    """删除黑名单：apply 写入、YAML 往返、reset 清空。"""
+    """删除黑名单：apply 写入、YAML 往返、reset 恢复预置白名单且手动清空不被覆盖。"""
+    from core import fs_delete
+
     entries = [
         {"path": r"C:\Windows", "mode": "prefix"},
         {"path": r"D:\keep", "mode": "exact"},
@@ -719,7 +731,100 @@ def test_delete_blacklist_roundtrip_and_apply(tmp_path):
     assert any(e.get("path") == r"C:\Windows" for e in again)
 
     store.reset_settings_to_defaults(lang="en")
+    assert store.get_delete_blacklist() == fs_delete.default_delete_blacklist()
+
+    # 用户显式清空并持久化后，重新从磁盘加载不得被强行写回默认项
+    apply_settings({"delete_blacklist": []})
     assert store.get_delete_blacklist() == []
+    store._delete_blacklist = fs_delete.default_delete_blacklist()
+    store.reload_settings_from_disk()
+    assert store.get_delete_blacklist() == []
+
+
+def test_legacy_settings_below_125_restores_default_blacklist(tmp_path):
+    """版本号为空或 < 1.2.5 的旧配置加载时自动恢复预置白名单；>= 1.2.5 保留用户配置。"""
+    from core import fs_delete
+
+    cfg = settings_path()
+    os.makedirs(os.path.dirname(cfg), exist_ok=True)
+    expected = fs_delete.default_delete_blacklist()
+
+    # 1) 无 wsmc_version 且 delete_blacklist 为空的旧配置 -> 自动恢复默认预置
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write('common:\n  lang: zh\n  delete_blacklist: "[]"\n')
+    store._delete_blacklist = []
+    store.reload_settings_from_disk()
+    assert store.get_delete_blacklist() == expected
+
+    # 2) 1.2.4 老配置含自定义白名单 -> 补齐预置规则且保留老用户自定义项
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write(
+            'wsmc_version: "1.2.4"\n'
+            'common:\n'
+            '  lang: zh\n'
+            '  delete_blacklist: "[{\\"path\\":\\"D:\\\\\\\\MyKeep\\",\\"mode\\":\\"exact\\"}]"\n'
+        )
+    store._delete_blacklist = []
+    store.reload_settings_from_disk()
+    got = store.get_delete_blacklist()
+    for item in expected:
+        assert item in got
+    assert {"path": r"D:\MyKeep", "mode": "exact"} in got
+
+    # 3) >= 1.2.5 配置中用户显式清空为 [] -> 尊重用户配置，不强行恢复
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write('wsmc_version: "1.2.5"\ncommon:\n  lang: zh\n  delete_blacklist: "[]"\n')
+    store._delete_blacklist = list(expected)
+    store.reload_settings_from_disk()
+    assert store.get_delete_blacklist() == []
+
+    # 4) settings_dict 提供只读默认预置白名单，供设置页按钮一键恢复
+    assert store.settings_dict()["default_delete_blacklist"] == expected
+
+
+def test_legacy_perf_test_does_not_drop_restored_default_blacklist(tmp_path):
+    """<1.2.5 旧配置在升级后先跑性能测速时，不得仅改写版本号而把旧空白名单留在磁盘。"""
+    from core import fs_delete
+
+    cfg = settings_path()
+    os.makedirs(os.path.dirname(cfg), exist_ok=True)
+    expected = fs_delete.default_delete_blacklist()
+
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write(
+            'wsmc_version: "1.2.4"\n'
+            'common:\n'
+            '  lang: zh\n'
+            '  delete_blacklist: "[]"\n'
+            'ui:\n'
+            '  ui_v2_welcome_seen: true\n'
+        )
+    store._delete_blacklist = []
+    store.reload_settings_from_disk()
+    assert store.get_delete_blacklist() == expected
+
+    # 触发磁盘性能测速写盘
+    ok = store.save_perf_test("C:\\", {"mode": "threads", "best": 4, "elapsed_s": 1.2})
+    assert ok is True
+
+    # 重载磁盘配置后，预置默认白名单依然完整存在
+    store._delete_blacklist = []
+    store.reload_settings_from_disk()
+    assert store.get_delete_blacklist() == expected
+
+
+def test_has_existing_usage_traces_distinguishes_legacy_with_delete_history(tmp_path):
+    """无 settings.yaml 但含旧快照或 links.json 时，即使已有 delete_history.json 仍视为老用户；纯 1.2.5 新目录则否。"""
+    legacy_root = tmp_path / "legacy_with_del_hist"
+    (legacy_root / "snapshots").mkdir(parents=True)
+    (legacy_root / "snapshots" / "old.db").write_bytes(b"db")
+    (legacy_root / "delete_history.json").write_text('{"version":1,"items":[]}', encoding="utf-8")
+    assert store._has_existing_usage_traces(str(legacy_root)) is True
+
+    fresh_root = tmp_path / "fresh_with_del_hist"
+    fresh_root.mkdir(parents=True)
+    (fresh_root / "delete_history.json").write_text('{"version":1,"items":[]}', encoding="utf-8")
+    assert store._has_existing_usage_traces(str(fresh_root)) is False
 
 
 def test_apply_settings_batch_always_writes(tmp_path):
@@ -828,9 +933,10 @@ def test_apply_loaded_empty_keeps_defaults():
     assert get_use_mft() is False
 
 
-def test_yaml_keeps_unknown_keys_and_sections(tmp_path):
-    """解析不丢未知键/节；common 与 ai 同为顶层节；apply 只消费认识的字段。"""
+def test_yaml_ignores_legacy_ai_section_and_unknown_keys(tmp_path):
+    """历史 settings.yaml 含 ai: 节与未知节时能静默兼容，不读入内存也不写回。"""
     path = str(tmp_path / "settings.yaml")
+    legacy_secret = "sk-legacy-do-not-load-12345"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(
             "common:\n"
@@ -839,6 +945,7 @@ def test_yaml_keeps_unknown_keys_and_sections(tmp_path):
             "ai:\n"
             "  enabled: true\n"
             "  model: m1\n"
+            f'  api_key: "{legacy_secret}"\n'
             "  mystery: keep-me\n"
             "other:\n"
             "  foo: bar\n"
@@ -847,18 +954,20 @@ def test_yaml_keeps_unknown_keys_and_sections(tmp_path):
     assert set(loaded.keys()) >= {"common", "ai", "other"}
     assert loaded["common"].get("scan_workers") == "8"
     assert loaded["common"].get("future_flag") == "true"
-    assert loaded["ai"].get("enabled") == "true"
-    assert loaded["ai"].get("model") == "m1"
-    assert loaded["ai"].get("mystery") == "keep-me"
     assert loaded.get("other") == {"foo": "bar"}
 
     store._scan_workers = store.default_scan_workers()
-    store._ai_enabled = False
-    store._ai_model = ""
     _apply_loaded(loaded)
     assert get_scan_workers() == 8
-    assert store.get_ai_settings()["enabled"] is True
-    assert store.get_ai_settings()["model"] == "m1"
+    snap = store.settings_dict()
+    assert "ai" not in snap
+    assert legacy_secret not in str(snap)
+
+    # 重新写盘后不再保留历史 ai: 节与密钥
+    store._write_settings_yaml(path, store._settings_payload())
+    rewritten = open(path, encoding="utf-8").read()
+    assert "\nai:" not in rewritten
+    assert legacy_secret not in rewritten
 
 
 # ---- 工具侧栏状态持久化 ----
@@ -1004,6 +1113,87 @@ def test_pinned_snapshots_roundtrip(tmp_path):
     assert store.get_pinned_snapshots() == []
 
 
+def test_snapshot_order_and_sort_roundtrip(tmp_path):
+    """手动排序与排序模式：默认值、去重归一、YAML 落盘重读、恢复默认清空。"""
+    a = str(tmp_path / "snaps" / "a.db")
+    b = str(tmp_path / "snaps" / "b.db")
+    assert store.get_snapshot_order() == []
+    assert store.get_snapshot_sort() == "time-desc"
+
+    assert set_snapshot_order([b, a, "", "  ", a.upper()]) == [b, a]
+    assert set_snapshot_sort("manual") == "manual"
+    assert set_snapshot_sort("NAME-ASC") == "name-asc"
+    assert set_snapshot_sort("invalid_mode") == "time-desc"
+    assert set_snapshot_sort("manual") == "manual"
+
+    yaml_text = open(settings_path(), encoding="utf-8").read()
+    assert "pinned_snapshots:" in yaml_text
+    assert "snapshot_order:" in yaml_text
+    assert "snapshot_sort: manual" in yaml_text
+
+    store._reset_settings_in_memory(lang="en")
+    assert store.get_snapshot_order() == []
+    assert store.get_snapshot_sort() == "time-desc"
+
+    _apply_loaded(_load_settings_yaml(settings_path()))
+    assert store.get_snapshot_order() == [b, a]
+    assert store.get_snapshot_sort() == "manual"
+    assert store.settings_dict()["snapshot_order"] == [b, a]
+    assert store.settings_dict()["snapshot_sort"] == "manual"
+
+    apply_settings({"snapshot_order": [a], "snapshot_sort": "bogus"})
+    assert store.get_snapshot_order() == [a]
+    assert store.get_snapshot_sort() == "time-desc"
+
+    reset_settings_to_defaults(lang="en")
+    assert store.get_snapshot_order() == []
+    assert store.get_snapshot_sort() == "time-desc"
+
+
+def test_snapshot_order_and_sort_persist_failure_rollback_and_dir_migration(tmp_path, monkeypatch):
+    """写盘失败时回滚内存值；迁移 snapshot_dir 时自动重映射 snapshot_order 路径。"""
+    old_dir = tmp_path / "old_snaps"
+    new_dir = tmp_path / "new_snaps"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    set_snapshot_dir(str(old_dir))
+
+    root_db = str(old_dir / "root.db")
+    sub_dir = old_dir / "grp"
+    sub_dir.mkdir()
+    sub_db = str(sub_dir / "sub.db")
+    _write(root_db, r"C:\\", 100, 1.0)
+    _write(sub_db, r"D:\\", 200, 2.0)
+
+    set_snapshot_order([sub_db, root_db])
+    set_snapshot_sort("manual")
+
+    # 迁移目录应同步更新 snapshot_order
+    res = apply_settings({"snapshot_dir": str(new_dir)})
+    assert res.get("snapshot_dir_changed") is True
+    expected_sub = os.path.abspath(str(new_dir / "grp" / "sub.db"))
+    expected_root = os.path.abspath(str(new_dir / "root.db"))
+    assert store.get_snapshot_order() == [expected_sub, expected_root]
+
+    # 写盘失败回滚
+    def _boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_persist", _boom)
+    with pytest.raises(OSError):
+        set_snapshot_order([expected_root])
+    assert store.get_snapshot_order() == [expected_sub, expected_root]
+
+    with pytest.raises(OSError):
+        set_snapshot_sort("name-desc")
+    assert store.get_snapshot_sort() == "manual"
+
+    with pytest.raises(OSError):
+        store.set_snapshot_order_and_sort([expected_root], "time-asc")
+    assert store.get_snapshot_order() == [expected_sub, expected_root]
+    assert store.get_snapshot_sort() == "manual"
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -1129,8 +1319,8 @@ def test_wipe_blocks_persist_after_delete(tmp_path, monkeypatch):
     assert not app_base.exists()
 
 
-def test_wipe_clears_ai_key(tmp_path, monkeypatch):
-    """删数据后内存里的接口密钥也要清掉，不能留在会话里。"""
+def test_wipe_resets_memory_settings_without_ai(tmp_path, monkeypatch):
+    """删数据后内存里的设置全部回默认，且不存在残留 AI 配置。"""
     from core.store import wipe_app_data
 
     app_base = tmp_path / "WhoShitsOnMyC"
@@ -1138,11 +1328,12 @@ def test_wipe_clears_ai_key(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "_app_base_dir_path", lambda: str(app_base))
     monkeypatch.setattr(store, "_app_base_dir", lambda: str(app_base))
     store._data_wiped = False
-    store.set_ai_settings({"api_key": "secret-key", "enabled": True})
+    store.set_scan_workers(7)
 
     r = wipe_app_data(delete_data=True)
     assert r["ok"] is True
-    assert store.get_ai_settings().get("api_key") == ""
+    assert store.get_scan_workers() == store.default_scan_workers()
+    assert "ai" not in store.settings_dict()
 
 
 def test_size_source_apply_and_persist(tmp_path, monkeypatch):
@@ -1196,3 +1387,80 @@ def test_set_theme_returns_effective_value(tmp_path, monkeypatch):
     monkeypatch.setattr(_store, "_app_data_root", str(tmp_path))
     assert _store.set_theme("dark") == "dark"
     assert _store.resolve_theme(_store.set_theme("dark")) == "dark"
+
+
+def test_settings_yaml_records_and_tracks_wsmc_version(tmp_path, monkeypatch):
+    """settings.yaml 自动记录修改它的 wsmc_version，并保留旧文件版本供迁移判断。"""
+    import version
+    from core import store as _store
+
+    monkeypatch.setattr(_store, "_app_data_root", str(tmp_path))
+    cfg = tmp_path / "settings.yaml"
+
+    # 1) 旧版无 wsmc_version 字段的配置：读取后返回空串
+    cfg.write_text(
+        "# WhoShitsOnMyC settings — legacy\ncommon:\n  scan_workers: 6\n",
+        encoding="utf-8",
+    )
+    _store.reload_settings_from_disk()
+    assert _store.get_settings_wsmc_version() == ""
+    assert _store.settings_dict()["wsmc_version"] == ""
+
+    # 2) 旧版带历史版本号（含 v 前缀）：加载后归一化保留旧版本号，便于启动判断
+    cfg.write_text(
+        "# WhoShitsOnMyC settings — old\nwsmc_version: \"v1.2.0\"\ncommon:\n  scan_workers: 6\n",
+        encoding="utf-8",
+    )
+    _store.reload_settings_from_disk()
+    assert _store.get_settings_wsmc_version() == "1.2.0"
+    assert _store.settings_dict()["wsmc_version"] == "1.2.0"
+
+    # 3) 修改任一设置并写盘：settings.yaml 顶层更新为当前 wsmc 版本
+    _store.apply_settings({"scan_workers": 8})
+    assert _store.get_settings_wsmc_version() == version.__version__
+    assert _store.settings_dict()["wsmc_version"] == version.__version__
+    text = cfg.read_text(encoding="utf-8")
+    assert f'wsmc_version: "{version.__version__}"' in text
+    loaded = _load_settings_yaml(str(cfg))
+    assert loaded.get("wsmc_version") == version.__version__
+
+    # 4) 局部更新 perf_tests（走 _patch_settings_yaml_perf_tests）也同步刷新旧文件的 wsmc_version
+    cfg.write_text(
+        "# WhoShitsOnMyC settings — old\nwsmc_version: \"1.1.0\"\ncommon:\n  scan_workers: 8\n",
+        encoding="utf-8",
+    )
+    assert _store._patch_settings_yaml_perf_tests(str(cfg), "C|1|2|3|4") is True
+    patched = _load_settings_yaml(str(cfg))
+    assert patched.get("wsmc_version") == version.__version__
+    assert patched["common"]["perf_tests"] == "C|1|2|3|4"
+
+    # 5) 恢复默认设置会删除 settings.yaml 并清空内存版本记录
+    _store.reset_settings_to_defaults()
+    assert _store.get_settings_wsmc_version() == ""
+    assert _store.settings_dict()["wsmc_version"] == ""
+
+
+def test_patch_settings_yaml_perf_tests_preserves_unicode_line_separators(tmp_path):
+    """_patch_settings_yaml_perf_tests 必须与 _parse_settings_text 拆行规则一致，不劈裂 \\u2028/\\u2029/\\x85。"""
+    import version
+    from core import store as _store
+
+    cfg = tmp_path / "settings.yaml"
+    original = (
+        "# WhoShitsOnMyC settings\n"
+        'wsmc_version: "1.0.0"\n'
+        "common:\n"
+        "  scan_workers: 4\n"
+        '  perf_tests: ""\n'
+        '  custom_note: "前段\u2028行分隔\u2029段落\x85控制"\n'
+    )
+    cfg.write_bytes(original.encode("utf-8"))
+
+    assert _store._patch_settings_yaml_perf_tests(str(cfg), "C|1|2|3|4") is True
+
+    text = cfg.read_text(encoding="utf-8")
+    assert not text.endswith("\n\n")
+    loaded = _load_settings_yaml(str(cfg))
+    assert loaded.get("wsmc_version") == version.__version__
+    assert loaded["common"]["perf_tests"] == "C|1|2|3|4"
+    assert loaded["common"]["custom_note"] == "前段\u2028行分隔\u2029段落\x85控制"

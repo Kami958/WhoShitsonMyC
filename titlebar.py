@@ -69,34 +69,32 @@ class TitleBarTheme:
         return {"ok": True, "theme": "dark" if dark else "light"}
 
     def hook(self) -> None:
-        """接管 pywebview 的标题栏主题逻辑，改跟应用主题走。
-
-        pywebview WinForms 后端在窗口创建时、以及系统「应用使用浅色」变化时，
-        会按注册表 AppsUseLightTheme 重刷标题栏。这和本程序自己的暗/浅切换
-        冲突。另外 Win10 上仅 SetWindowPos(FRAMECHANGED) 常常不换色，
-        用户一点最大化（真的改了客户区尺寸）才刷新——所以这里还挂上 Resize。
-        """
+        """兼容窗口壳主题挂钩：原生窗口不随系统覆盖标题栏，直接标记已挂接。"""
         if os.name != "nt" or self._hooked:
             return
         window = self._get_window()
-        form = getattr(window, "native", None) if window else None
+        if window is None:
+            return
+        if getattr(window, "hwnd", 0):
+            self._hooked = True
+            return
+        form = getattr(window, "native", None)
         if form is None:
             return
         try:
-            # 用实例属性盖掉类方法；UserPreferenceChanged 仍会调到这里。
-            form.update_title_bar_theme = (
-                lambda *a, **k: self.apply(self.dark, force_nudge=False)
-            )
-            # 最大化/还原会改尺寸，借这次系统重绘把标题栏颜色钉牢。
-            form.Resize += (
-                lambda *a, **k: (
-                    None
-                    if self._suppress_resize_apply
-                    else self._apply_hwnd(self.dark, force_nudge=False)
+            if hasattr(form, "Resize"):
+                form.update_title_bar_theme = (
+                    lambda *a, **k: self.apply(self.dark, force_nudge=False)
                 )
-            )
+                form.Resize += (
+                    lambda *a, **k: (
+                        None
+                        if self._suppress_resize_apply
+                        else self._apply_hwnd(self.dark, force_nudge=False)
+                    )
+                )
             self._hooked = True
-        except Exception:  # noqa: BLE001 - 钩不上就只靠主动 set_theme
+        except Exception:  # noqa: BLE001
             pass
 
     def suppress_resize_apply(self, on: bool) -> None:
@@ -134,85 +132,64 @@ class TitleBarTheme:
         *,
         force_nudge: bool = True,
     ) -> None:
-        """启动/切主题后延迟再刷（默认 2 次，够修 Win10，又不太拖首屏）。
-
-        每次调度递增 generation，旧 timer 回调自动作废，避免 shown/loaded/set_theme
-        叠在一起把 UI 线程打满。
-        force_nudge=False：首屏显示后只刷标题栏，不做尺寸微扰，避免可见闪动。
-        """
+        """启动/切主题后延迟再刷（零 .NET 依赖，使用轻量定时线程派发到 UI 线程）。"""
         if os.name != "nt":
             return
         window = self._get_window()
-        form = getattr(window, "native", None) if window else None
-        if form is None:
+        if window is None:
+            return
+        if not getattr(window, "hwnd", 0) and getattr(window, "native", None) is None:
             return
         self._refresh_gen += 1
         gen = self._refresh_gen
-        try:
-            import System.Windows.Forms as WinForms  # type: ignore
 
-            for ms in delays_ms:
-                timer = WinForms.Timer()
-                timer.Interval = int(ms)
+        def _fire(g: int = gen) -> None:
+            if g != self._refresh_gen:
+                return
+            self._run_on_ui(
+                lambda: self._apply_hwnd(self.dark, force_nudge=force_nudge)
+            )
 
-                def _tick(sender, _e, t=timer, g=gen):  # noqa: ANN001
-                    try:
-                        t.Stop()
-                        t.Dispose()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if g != self._refresh_gen:
-                        return
-                    self._apply_hwnd(self.dark, force_nudge=force_nudge)
-
-                timer.Tick += _tick
-                timer.Start()
-        except Exception:  # noqa: BLE001
-            def _later(delay: float, g: int = gen) -> None:
-                import time
-
-                time.sleep(delay)
-                if g != self._refresh_gen:
-                    return
-                self._run_on_ui(
-                    lambda: self._apply_hwnd(self.dark, force_nudge=force_nudge)
-                )
-
-            for ms in delays_ms:
-                threading.Thread(
-                    target=_later, args=(ms / 1000.0,), daemon=True
-                ).start()
+        for ms in delays_ms:
+            t = threading.Timer(max(0.0, float(ms)) / 1000.0, _fire)
+            t.daemon = True
+            t.start()
 
     def hwnd(self) -> int:
-        """尽力取到顶层窗口句柄：先问 pywebview 原生对象，再按标题兜底。"""
+        """尽力取到顶层窗口句柄：先读原生窗口 hwnd，再读 Handle，最后按标题兜底。"""
         try:
             window = self._get_window()
-            native = getattr(window, "native", None) if window else None
-            handle = getattr(native, "Handle", None) if native is not None else None
-            if handle is not None:
-                # pywebview WinForms 用 ToInt32()；IntPtr 上也优先走它，兼容性更好。
-                for meth in ("ToInt32", "ToInt64"):
-                    fn = getattr(handle, meth, None)
-                    if callable(fn):
-                        try:
-                            return int(fn())
-                        except Exception:  # noqa: BLE001
-                            pass
-                try:
-                    return int(handle)
-                except Exception:  # noqa: BLE001
-                    pass
+            if window is not None:
+                direct = getattr(window, "hwnd", 0)
+                if direct:
+                    return int(direct)
+                native = getattr(window, "native", None)
+                handle = getattr(native, "Handle", None) if native is not None else None
+                if handle is not None:
+                    for meth in ("ToInt32", "ToInt64"):
+                        fn = getattr(handle, meth, None)
+                        if callable(fn):
+                            try:
+                                return int(fn())
+                            except Exception:  # noqa: BLE001
+                                pass
+                    try:
+                        return int(handle)
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
         try:
             import ctypes
+            from ctypes import wintypes
 
-            # 标题会带管理员状态后缀，优先精确匹配当前标题，再回退到程序名。
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
             for title in self._get_title_candidates():
                 found = user32.FindWindowW(None, title)
                 if found:
-                    return found
+                    return int(found)
             return 0
         except Exception:  # noqa: BLE001
             return 0
@@ -220,26 +197,26 @@ class TitleBarTheme:
     # ---- 内部实现 ---------------------------------------------------------
 
     def _run_on_ui(self, fn) -> None:
-        """把可调用对象丢到 WinForms UI 线程执行；没有窗口则直接跑。"""
+        """把可调用对象派发到 UI 线程执行（零 .NET 依赖）；没有窗口则直接跑。"""
         window = self._get_window()
+        if window is not None:
+            run_on_ui = getattr(window, "run_on_ui", None)
+            if callable(run_on_ui):
+                try:
+                    run_on_ui(fn)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
         form = getattr(window, "native", None) if window else None
-        if form is None:
+        if form is not None:
             try:
-                fn()
+                if getattr(form, "InvokeRequired", False):
+                    begin = getattr(form, "BeginInvoke", None)
+                    if callable(begin):
+                        begin(fn)
+                        return
             except Exception:  # noqa: BLE001
                 pass
-            return
-        try:
-            if getattr(form, "InvokeRequired", False):
-                try:
-                    from System import Action  # type: ignore
-
-                    form.BeginInvoke(Action(fn))
-                except Exception:  # noqa: BLE001
-                    form.BeginInvoke(fn)
-                return
-        except Exception:  # noqa: BLE001
-            pass
         try:
             fn()
         except Exception:  # noqa: BLE001
@@ -266,9 +243,9 @@ class TitleBarTheme:
             import ctypes
             from ctypes import wintypes
 
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
             value = ctypes.c_int(1 if dark else 0)
-            dwm = ctypes.windll.dwmapi
+            dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
             DwmSetWindowAttribute = dwm.DwmSetWindowAttribute
             DwmSetWindowAttribute.argtypes = [
                 wintypes.HWND,
@@ -286,11 +263,26 @@ class TitleBarTheme:
                     ctypes.sizeof(value),
                 )
 
+            # 自绘标题栏模式下没有系统标题栏，跳过非客户区假失活与 ±1px 窗口微扰抖动
+            if getattr(self._window, "_custom_titlebar", False):
+                self._applied = bool(dark)
+                return
+
             SWP_NOSIZE = 0x0001
             SWP_NOMOVE = 0x0002
             SWP_NOZORDER = 0x0004
             SWP_NOACTIVATE = 0x0010
             SWP_FRAMECHANGED = 0x0020
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
             user32.SetWindowPos(
                 wintypes.HWND(hwnd),
                 None,

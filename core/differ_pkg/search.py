@@ -8,7 +8,7 @@ from .classify import _SEARCH_SORT_KEYS, _SearchEntry, _child_path, _side_cols
 from .children import _entry_matches
 from .searchhits import _hits_from_index
 from .hitspaths import _hits_with_paths
-from .sortnames import _sort_search_entries
+from .sortnames import _entry_delta, _sort_search_entries
 from .links import _split_parent
 import os
 import sqlite3
@@ -25,11 +25,14 @@ class DiffSearchMixin:
         sort: str = "delta-desc",
         case_sensitive: bool = False,
         exact: bool = False,
+        include_unchanged: bool = False,
     ) -> tuple[list[DiffNode], int]:
         """按名称（及路径子串）在两份快照中搜索，返回对比节点。
 
         - 默认：文件/文件夹 **名字** 包含关键词（SQLite ``LIKE``，ASCII 不区分大小写）
         - ``exact`` / ``case_sensitive``：在最宽候选上内存过滤（是子集，不重查库）
+        - 对比模式下默认过滤掉大小无变化项（``delta == 0``）；传 ``include_unchanged=True`` 时保留；
+          单快照浏览模式（两侧同快照）不受此限制，始终返回全部匹配条目
         - 关键词含路径分隔符时：按最后一段搜名字，再要求完整相对路径包含该关键词
         - 两侧去重；结果按 ``sort`` 排序后再 ``offset/limit`` 分页
         - 第二个返回值为命中路径总数（可大于本页条数）
@@ -45,6 +48,7 @@ class DiffSearchMixin:
                 ``name-asc`` / ``name-desc`` / ``mtime-desc``。
             case_sensitive: 是否区分大小写，默认否。
             exact: 是否严格整名匹配，默认否（包含匹配）。
+            include_unchanged: 对比模式下是否包含 ``delta == 0`` 的无变化条目，默认否。
         """
         q = (query or "").strip()
         self.search_truncated = False
@@ -55,6 +59,7 @@ class DiffSearchMixin:
         sort_key = sort if sort in _SEARCH_SORT_KEYS else "delta-desc"
         cs = bool(case_sensitive)
         ex = bool(exact)
+        effective_include = bool(include_unchanged) or bool(getattr(self, "_is_browse", False))
 
         norm_q = q.replace("/", os.sep).replace("\\", os.sep)
         # 新一轮搜索开始：清掉上一轮遗留的取消标记
@@ -70,16 +75,23 @@ class DiffSearchMixin:
                 self._search_sorted = {}
 
             # 区分大小写时不同大小写的关键词过滤结果不同，键须带原词
-            sorted_key = (norm_q if cs else cache_key, cs, ex, sort_key)
+            sorted_key = (norm_q if cs else cache_key, cs, ex, effective_include, sort_key)
             ordered = self._search_sorted.get(sorted_key)
             if ordered is None:
+                size_source = getattr(self, "_size_source", "actual")
+                filtered = entries
                 if cs or ex:
-                    entries = [
-                        e for e in entries
+                    filtered = [
+                        e for e in filtered
                         if _entry_matches(e, norm_q, case_sensitive=cs, exact=ex)
                     ]
+                if not effective_include:
+                    filtered = [
+                        e for e in filtered
+                        if _entry_delta(e, size_source) != 0
+                    ]
                 ordered = _sort_search_entries(
-                    entries, sort_key, getattr(self, "_size_source", "actual")
+                    filtered, sort_key, size_source
                 )
                 self._search_sorted[sorted_key] = ordered
 

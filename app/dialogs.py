@@ -70,7 +70,14 @@ def pick_initial_dir(preferred_dir: str = "") -> str:
     except Exception:  # noqa: BLE001 - 身份解析失败时继续尝试后续候选
         pass
     try:
-        candidates.append(store.get_snapshot_dir())
+        # 仅探测已存在的快照目录，绝不调用 get_snapshot_dir() 触发 os.makedirs 重建已迁走的旧目录
+        cfg_snap = store.get_snapshot_dir_configured()
+        if cfg_snap and os.path.isdir(cfg_snap):
+            candidates.append(cfg_snap)
+        else:
+            builtin_snap = store.builtin_snapshot_dir()
+            if builtin_snap and os.path.isdir(builtin_snap):
+                candidates.append(builtin_snap)
     except Exception:  # noqa: BLE001 - 快照目录不可用时继续尝试后续候选
         pass
     candidates.append(_current_drive_root())
@@ -89,8 +96,8 @@ def pick_initial_dir(preferred_dir: str = "") -> str:
 
 
 def _dialog_type(kind: str) -> Any:
-    """把 ``folder`` / ``open`` / ``save`` 转成当前 pywebview 的对话框枚举。"""
-    import webview
+    """把 ``folder`` / ``open`` / ``save`` 转成窗口层的对话框枚举（零 pywebview 依赖）。"""
+    from app import native_webview as webview
 
     attr_names = {
         "folder": ("FOLDER", "FOLDER_DIALOG"),

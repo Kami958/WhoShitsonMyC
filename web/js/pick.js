@@ -27,14 +27,22 @@ function swapPick() {
 function clearPick() {
   state.oldPath = "";
   state.newPath = "";
+  state.searchIncludeUnchanged = false;
   updatePickers();
   renderSnapshotList();
   if (state.compared) resetCompareView();
-  else if (typeof resetSearchPreheatUi === "function") resetSearchPreheatUi();
+  else {
+    if (typeof resetSearchPreheatUi === "function") resetSearchPreheatUi();
+    if (typeof syncSearchOptionsChrome === "function") syncSearchOptionsChrome();
+  }
 }
 
 function snapByPath(path) {
-  return state.snapshots.find((s) => s.path === path);
+  if (!path) return undefined;
+  if (typeof sameWinPath === "function") {
+    return state.snapshots.find((s) => s && sameWinPath(s.path, path));
+  }
+  return state.snapshots.find((s) => s && s.path === path);
 }
 
 function updatePickers() {
@@ -103,6 +111,7 @@ function openDropdown(which, anchor, opts) {
   }
   _ddAnchor = anchor;
   dd.innerHTML = "";
+  dd.setAttribute("role", "listbox");
   // 已选中项：对比条看两侧的 old/new，其它调用方用 opts.current 给路径
   const curOld = o.current !== undefined ? "" : state.oldPath;
   const curNew = o.current !== undefined ? o.current : state.newPath;
@@ -112,11 +121,33 @@ function openDropdown(which, anchor, opts) {
     for (const s of state.snapshots) {
       const item = document.createElement("div");
       item.className = "dd-item";
-      if (curOld && s.path === curOld) {
-        item.classList.add("is-current-old");
-      }
-      if (curNew && s.path === curNew) {
-        item.classList.add("is-current-new");
+      item.setAttribute("role", "option");
+      const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
+      const isCurOld = !!(curOld && same(s.path, curOld));
+      const isCurNew = !!(curNew && same(s.path, curNew));
+      if (isCurOld) item.classList.add("is-current-old");
+      if (isCurNew) item.classList.add("is-current-new");
+      item.setAttribute(
+        "aria-selected",
+        (which === "old" ? isCurOld : isCurNew) ? "true" : "false"
+      );
+      if (!o.onPick) {
+        const otherPath = which === "old" ? curNew : curOld;
+        const otherSnap = otherPath ? snapByPath(otherPath) : null;
+        if (otherSnap) {
+          const normFn =
+            typeof normWinPathKey === "function"
+              ? normWinPathKey
+              : (p) => String(p || "").trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+          const sameRoot = !!normFn(s.root) && normFn(s.root) === normFn(otherSnap.root);
+          if (!sameRoot) {
+            item.classList.add("is-incomparable");
+            item.title =
+              s.root && otherSnap.root
+                ? t("snapIncompatibleWithRole", s.root, otherSnap.root)
+                : t("snapIncompatibleRoot");
+          }
+        }
       }
       const noteText = (s.note || "").trim();
       const noteHtml = noteText

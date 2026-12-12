@@ -8,17 +8,25 @@ settings.yaml 的读写仍在 core/store.py；此处只依赖其只读接口
 
 from __future__ import annotations
 
+import errno
 import os
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from .compress import (
+    CompressCancelled,
+    CompressError,
+    compress_db,
     drop_cache_for,
     is_compressed_path,
     is_snapshot_filename,
     read_meta_any,
     write_snapshot_note,
 )
+from . import applog, fs_paths, i18n
+from .models import parse_schedule_run_id
 from .snapshot import SnapshotError
 
 
@@ -40,13 +48,8 @@ _FOLDER_BAD_RE = re.compile(r'[\x00-\x1f\\/:*?"<>|]')
 
 
 def _same_dir(a: str, b: str) -> bool:
-    """两路径是否同一目录（规范化后比较）。"""
-    try:
-        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(
-            os.path.abspath(b)
-        )
-    except OSError:
-        return False
+    """两路径是否同一目录（规范化后比较，委托 ``core.fs_paths.same_path``）。"""
+    return fs_paths.same_path(a, b)
 
 
 def default_snapshot_dir() -> str:
@@ -100,6 +103,10 @@ class SnapshotInfo:
     actual_size_recorded: bool = False
     # 采集过但仍没拿到实际占用的条目数；界面据此披露覆盖缺口
     actual_size_unrecorded: int = 0
+    # 触发来源：""=手动扫描，"time"=定时计划，"free_below"=空间低于阈值
+    trigger_kind: str = ""
+    # 计划任务递增执行编号（schedule_history.json 的 run_id）；手动或旧快照为 None
+    schedule_run_id: int | None = None
 
     @property
     def content_key(self) -> str:
@@ -129,6 +136,9 @@ class SnapshotInfo:
             "actual_size_total": self.actual_size_total,
             "actual_size_recorded": self.actual_size_recorded,
             "actual_size_unrecorded": self.actual_size_unrecorded,
+            "trigger_kind": self.trigger_kind or "",
+            "auto_source": self.trigger_kind or "",
+            "schedule_run_id": parse_schedule_run_id(self.schedule_run_id),
         }
 
 
@@ -203,8 +213,9 @@ def _resolve_folder_dir(folder: str, base_dir: str | None = None) -> str:
 
 
 def new_snapshot_path(root: str, when: float | None = None, out_dir: str | None = None) -> str:
-    """为一次新扫描生成快照文件路径，形如 ``C_2026-07-10_1530.db``。
+    """为一次新扫描生成唯一快照文件路径，形如 ``C_2026-07-10_153012_a1b2c3d4.db``。
 
+    带 8 位随机十六进制后缀，确保同目录同秒内多次或并发扫描不会复用同一路径。
     扫描过程始终先写未压缩的 ``.db``；若开启压缩，扫完后再换成 ``.dbz``。
     新建扫描始终落在快照根目录（不自动进归纳文件夹）。
 
@@ -214,9 +225,168 @@ def new_snapshot_path(root: str, when: float | None = None, out_dir: str | None 
         out_dir: 存放目录，默认 :func:`default_snapshot_dir`。
     """
     out_dir = out_dir or default_snapshot_dir()
-    stamp = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(when or time.time()))
-    name = f"{_root_label(root)}_{stamp}.db"
+    stamp = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(when if when is not None else time.time()))
+    uid = uuid.uuid4().hex[:8]
+    name = f"{_root_label(root)}_{stamp}_{uid}.db"
     return os.path.join(out_dir, name)
+
+
+def reserve_snapshot_staging(
+    root: str, when: float | None = None, out_dir: str | None = None
+) -> tuple[str, str]:
+    """独占创建一次扫描的暂存文件，返回 ``(staging_path, final_db_path)``。
+
+    通过 ``O_CREAT | O_EXCL`` 原子占位，确保并发进程或同秒连续扫描绝对不会
+    写到同一文件；暂存文件以 ``.part`` 结尾，扫描完成原子发布前对快照列表不可见。
+    """
+    target_dir = os.path.abspath(out_dir or default_snapshot_dir())
+    os.makedirs(target_dir, exist_ok=True)
+    ts = when if when is not None else time.time()
+    stamp = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(ts))
+    prefix = f"{_root_label(root)}_{stamp}"
+
+    for _ in range(64):
+        uid = uuid.uuid4().hex[:8]
+        final_db = os.path.join(target_dir, f"{prefix}_{uid}.db")
+        final_dbz = os.path.join(target_dir, f"{prefix}_{uid}.dbz")
+        staging = final_db + ".part"
+        if os.path.exists(final_db) or os.path.exists(final_dbz):
+            continue
+        try:
+            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return staging, final_db
+    raise OSError("failed to reserve unique snapshot staging path")
+
+
+def discard_snapshot_staging(staging_path: str) -> None:
+    """安全丢弃扫描未完成留下的暂存文件及其 SQLite 附属文件。"""
+    if not staging_path:
+        return
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = staging_path + suffix
+        try:
+            if os.path.isfile(candidate):
+                os.remove(candidate)
+        except OSError as exc:
+            applog.warn(f"discard snapshot staging failed: {exc}")
+
+
+def publish_snapshot_staging(
+    staging_path: str,
+    final_db_path: str,
+    meta,
+    *,
+    compress: bool,
+    timer=None,
+    on_compress_start=None,
+    compress_fn=None,
+    cancel=None,
+) -> tuple[str, bool, str]:
+    """将已完成的扫描暂存文件原子发布为正式快照（``.db`` 或 ``.dbz``）。
+
+    图形界面与命令行共用此发布流程：开启压缩时先压成目标 ``.dbz``，压缩失败则
+    原子改名保留未压缩的 ``.db`` 并返回告警文案，绝不丢弃已完成扫描成果；
+    若压缩过程中主动取消则向上抛出 :class:`CompressCancelled`，由调用方丢弃暂存文件。
+
+    Returns:
+        ``(final_path, compressed, warning_message)``
+    """
+    if not compress:
+        os.replace(staging_path, final_db_path)
+        return final_db_path, False, ""
+
+    if cancel is not None and cancel():
+        raise CompressCancelled(i18n.t("压缩已取消", "Compression cancelled"))
+
+    if on_compress_start is not None:
+        on_compress_start()
+
+    final_dbz_path = os.path.splitext(final_db_path)[0] + ".dbz"
+    do_compress = compress_fn or compress_db
+    try:
+        if timer is not None:
+            timer.span_start("compress")
+        try:
+            if compress_fn is None:
+                final_path = do_compress(
+                    staging_path, meta, dest_path=final_dbz_path, cancel=cancel
+                )
+            else:
+                final_path = do_compress(staging_path, meta, dest_path=final_dbz_path)
+        finally:
+            if timer is not None:
+                timer.span_end("compress")
+        return final_path, str(final_path).lower().endswith(".dbz"), ""
+    except CompressCancelled:
+        raise
+    except CompressError as exc:
+        applog.exception(
+            f"Snapshot compress failed (file_count={getattr(meta, 'file_count', 0)})",
+            exc,
+        )
+        try:
+            os.replace(staging_path, final_db_path)
+        except OSError as rep_exc:
+            # 保底改名也受阻时绝不向上抛成「扫描失败并删除暂存」，保留已扫完的暂存文件。
+            applog.exception("Snapshot staging fallback rename failed", rep_exc)
+            warning = i18n.t(
+                f"快照已扫完，但压缩与转正均失败，已完成数据仍保留在暂存文件：{staging_path}（{rep_exc}）",
+                f"Scan completed, but compression and rename both failed; data kept at staging file: {staging_path} ({rep_exc})",
+            )
+            return staging_path, False, warning
+        warning = i18n.t(
+            f"快照已保存，但压缩失败，已保留未压缩文件：{exc}",
+            f"Snapshot saved, but compression failed; kept uncompressed file: {exc}",
+        )
+        return final_db_path, False, warning
+
+
+def sweep_stale_staging_files(
+    out_dir: str | None = None, *, min_age_seconds: float = 3600.0
+) -> int:
+    """清理快照根目录中因强杀或断电遗留的过期 ``.db.part`` 暂存文件。
+
+    仅清理超过 ``min_age_seconds`` 未修改的暂存文件，避免误删另一并发进程
+    正在写入的新暂存文件；被占用的文件删除失败时静默跳过。
+    """
+    try:
+        target_dir = os.path.abspath(out_dir or default_snapshot_dir())
+    except OSError:
+        return 0
+    if not os.path.isdir(target_dir):
+        return 0
+
+    now = time.time()
+    cutoff = now - max(0.0, float(min_age_seconds))
+    removed = 0
+    try:
+        names = os.listdir(target_dir)
+    except OSError:
+        return 0
+
+    for name in names:
+        low = name.lower()
+        if not (
+            low.endswith(".db.part")
+            or low.endswith(".partial")
+            or low.endswith(".note-partial")
+        ):
+            continue
+        path = os.path.join(target_dir, name)
+        try:
+            st = os.stat(path)
+            if not os.path.isfile(path):
+                continue
+            if st.st_mtime > cutoff:
+                continue
+            os.remove(path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def set_note(path: str, note: str) -> str:
@@ -278,6 +448,8 @@ def snapshot_info(path: str, *, base_dir: str | None = None) -> SnapshotInfo:
         actual_size_total=meta.actual_size_total,
         actual_size_recorded=meta.actual_size_recorded,
         actual_size_unrecorded=int(meta.actual_size_unrecorded or 0),
+        trigger_kind=(meta.trigger_kind or "").strip(),
+        schedule_run_id=parse_schedule_run_id(meta.schedule_run_id),
     )
 
 
@@ -297,7 +469,7 @@ def list_snapshot_folders(out_dir: str | None = None) -> list[str]:
     for name in entries:
         path = os.path.join(out_dir, name)
         try:
-            if not os.path.isdir(path) or os.path.islink(path):
+            if not os.path.isdir(path) or fs_paths.is_reparse_point(path):
                 continue
         except OSError:
             continue
@@ -330,6 +502,35 @@ def create_snapshot_folder(name: str, out_dir: str | None = None) -> str:
     if not os.path.isdir(path):
         raise OSError(f"not a directory: {path}")
     return safe
+
+
+def _is_cross_device_error(exc: OSError) -> bool:
+    """是否为真正的跨卷移动错误（EXDEV / WinError 17）。"""
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
+def _move_file_safe(src: str, dest: str) -> None:
+    """同卷优先原子移动；仅在跨卷时回退复制+删源，删源失败则回滚目标副本。"""
+    try:
+        os.replace(src, dest)
+        return
+    except OSError as exc:
+        if not _is_cross_device_error(exc):
+            raise
+    shutil.copy2(src, dest)
+    try:
+        drop_cache_for(src)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.remove(src)
+    except OSError:
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except OSError:
+            pass
+        raise
 
 
 def move_snapshot_to_folder(
@@ -379,17 +580,7 @@ def move_snapshot_to_folder(
         pass
 
     src_parent = os.path.dirname(src)
-    try:
-        os.replace(src, dest)
-    except OSError:
-        import shutil
-
-        shutil.copy2(src, dest)
-        try:
-            drop_cache_for(src)
-        except Exception:  # noqa: BLE001
-            pass
-        os.remove(src)
+    _move_file_safe(src, dest)
 
     # 源在 base 下一层子目录且已空 → 删空夹
     try:
@@ -482,23 +673,16 @@ def delete_snapshot_folder(
                     drop_cache_for(p)
                 except Exception:  # noqa: BLE001
                     pass
-                try:
-                    os.replace(p, dest)
-                except OSError:
-                    import shutil
-
-                    shutil.copy2(p, dest)
-                    try:
-                        drop_cache_for(p)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    os.remove(p)
+                _move_file_safe(p, dest)
                 processed += 1
-            elif os.path.isdir(p) and not os.path.islink(p):
+            elif os.path.isdir(p) and not fs_paths.is_reparse_point(p):
                 raise OSError(f"unexpected subfolder: {n}")
             else:
                 try:
-                    os.remove(p)
+                    if fs_paths.is_reparse_dir(p):
+                        os.rmdir(p)
+                    else:
+                        os.remove(p)
                 except OSError as exc:
                     raise OSError(f"cannot remove {n}: {exc}") from exc
         leftover = os.listdir(path) if os.path.isdir(path) else []
@@ -572,7 +756,7 @@ def list_snapshots(out_dir: str | None = None) -> list[SnapshotInfo]:
         try:
             if os.path.isfile(path) and is_snapshot_filename(name):
                 _try_add(path)
-            elif os.path.isdir(path) and not os.path.islink(path):
+            elif os.path.isdir(path) and not fs_paths.is_reparse_point(path):
                 try:
                     sanitize_folder_name(name)
                 except ValueError:

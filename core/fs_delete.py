@@ -1,6 +1,6 @@
-"""对比树目标路径的安全删除（回收站 / 永久）与黑名单匹配。
+"""对比树目标路径的安全删除（回收站 / 永久）与白名单匹配。
 
-不依赖 AI / httpx；Windows 回收站走 shell32.SHFileOperationW。
+Windows 回收站走 shell32.SHFileOperationW。
 """
 
 from __future__ import annotations
@@ -191,6 +191,84 @@ def normalize_delete_blacklist(raw: Any) -> list[dict[str, str]]:
     return out
 
 
+def _env_lookup(env: Any, *names: str) -> str:
+    """大小写无关地读取环境变量，返回去首尾空白与末尾分隔符后的非空值。"""
+    if not env:
+        return ""
+    lowered: dict[str, str] | None = None
+    for name in names:
+        val = env.get(name)
+        if val is None:
+            if lowered is None:
+                lowered = {str(k).lower(): str(v) for k, v in env.items() if v is not None}
+            val = lowered.get(name.lower())
+        if val is not None:
+            s = str(val).strip().rstrip("\\/")
+            if s:
+                return s
+    return ""
+
+
+def _resolve_env_dir(env: Any, names: tuple[str, ...], fallback: str, sys_drive: str) -> str:
+    """读取目录环境变量，规范补全盘符并回落默认路径。"""
+    raw = _env_lookup(env, *names)
+    if not raw:
+        return fallback
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        return raw
+    if raw.startswith(("\\", "/")):
+        rel = raw.lstrip("\\/")
+        return f"{sys_drive}\\{rel}" if rel else fallback
+    return fallback
+
+
+def default_delete_blacklist(*, environ: Any = None) -> list[dict[str, str]]:
+    """生成预置默认删除保护白名单（不硬编码锁死，用户可在设置中自由增删或清空）。"""
+    env = os.environ if environ is None else environ
+    raw_root = _env_lookup(env, "SystemRoot", "windir")
+    raw_drive = _env_lookup(env, "SystemDrive")
+    if raw_drive and len(raw_drive) >= 2 and raw_drive[1] == ":" and raw_drive[0].isalpha():
+        sys_drive = raw_drive[:2]
+    elif raw_root and len(raw_root) >= 2 and raw_root[1] == ":" and raw_root[0].isalpha():
+        sys_drive = raw_root[:2]
+    else:
+        sys_drive = "C:"
+
+    sys_root = _resolve_env_dir(env, ("SystemRoot", "windir"), f"{sys_drive}\\Windows", sys_drive)
+    prog_files = _resolve_env_dir(env, ("ProgramFiles",), f"{sys_drive}\\Program Files", sys_drive)
+    prog_files_x86 = _resolve_env_dir(
+        env, ("ProgramFiles(x86)",), f"{sys_drive}\\Program Files (x86)", sys_drive
+    )
+    prog_data = _resolve_env_dir(env, ("ProgramData",), f"{sys_drive}\\ProgramData", sys_drive)
+    users_root = f"{sys_drive}\\Users"
+
+    user_profile = _env_lookup(env, "USERPROFILE")
+    if not user_profile and environ is None and os.name == "nt":
+        try:
+            home = os.path.expanduser("~").strip().rstrip("\\/")
+            if len(home) > 3 and home[1] == ":" and home[0].isalpha():
+                user_profile = home
+        except OSError:
+            user_profile = ""
+
+    raw_items: list[dict[str, str]] = [
+        {"path": sys_root, "mode": "prefix"},
+        {"path": f"{sys_drive}\\Windows.old", "mode": "prefix"},
+        {"path": f"{sys_drive}\\Recovery", "mode": "prefix"},
+        {"path": f"{prog_files}\\WindowsApps", "mode": "prefix"},
+        {"path": r"^[A-Za-z]:\\\$", "mode": "regex"},
+        {"path": r"^[A-Za-z]:\\System Volume Information([\\/]|$)", "mode": "regex"},
+        {"path": prog_files, "mode": "exact"},
+        {"path": prog_files_x86, "mode": "exact"},
+        {"path": prog_data, "mode": "exact"},
+        {"path": users_root, "mode": "exact"},
+    ]
+    if user_profile and len(user_profile) > 3 and user_profile[1] == ":" and user_profile[0].isalpha():
+        raw_items.append({"path": user_profile, "mode": "exact"})
+        raw_items.append({"path": f"{user_profile}\\AppData", "mode": "exact"})
+    return normalize_delete_blacklist(raw_items)
+
+
 def blacklist_entry_valid(path: str, mode: str) -> str | None:
     """校验单条；通过返回 None，否则返回错误说明（英文短句，调用方 i18n）。"""
     p = (path or "").strip()
@@ -264,7 +342,7 @@ def evaluate_pending_candidate(
 ) -> dict[str, Any]:
     """评估路径是否允许进入待删除列表（**不**执行删除）。
 
-    用于 AI 提议 / 人工确认前的白名单与结构校验。默认不因「当前不存在」拒绝入队
+    用于人工确认前的白名单与结构校验。默认不因「当前不存在」拒绝入队
     （执行删除时仍会再校验）；``require_exists=True`` 时与真删前一致。
 
     Returns:
@@ -383,7 +461,7 @@ def _recycle_volume_root(abs_path: str) -> str:
     import ctypes
 
     buf = ctypes.create_unicode_buffer(32768)
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     get_mount = kernel32.GetVolumePathNameW
     get_mount.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
     get_mount.restype = ctypes.c_bool
@@ -402,7 +480,10 @@ def _recycle_drive_type(volume_root: str) -> int:
     """GetDriveTypeW 探测卷类型；探测本身失败时抛出。"""
     import ctypes
 
-    return int(ctypes.windll.kernel32.GetDriveTypeW(volume_root))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetDriveTypeW.restype = ctypes.c_uint
+    return int(kernel32.GetDriveTypeW(volume_root))
 
 
 def _recycle_policy_blocks() -> bool:
@@ -434,7 +515,7 @@ def _recycle_volume_nukes(volume_root: str) -> bool:
     import winreg
 
     buf = ctypes.create_unicode_buffer(1024)
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     get_volume = kernel32.GetVolumeNameForVolumeMountPointW
     get_volume.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
     get_volume.restype = ctypes.c_bool
@@ -553,14 +634,16 @@ def _clear_readonly(path: str) -> bool:
 
 
 def _remove_file_or_link(path: str) -> None:
-    """删单个文件、文件符号链接，或目录链接本身。
+    """删单个文件、文件符号链接，或目录链接本身（含悬空目录联接/目录符号链接）。
 
     目录链接（交叉点、目录符号链接）在 Windows 上只能用删空目录的方式去掉
     链接本身，普通文件与文件符号链接要用删文件的方式。按对象类型选一种，
     不在失败后换另一种：换用另一种只会把真实原因（文件被占用、没有权限）
     替换成“目录名称无效”，对定位没有任何帮助。
     """
-    if os.path.isdir(path) and _is_reparse_path(path):
+    from .fs_paths import is_reparse_dir
+
+    if is_reparse_dir(path):
         os.rmdir(path)
         return
     os.unlink(path)
@@ -605,39 +688,17 @@ def _bump(counter: dict, on_progress: Any) -> None:
 
 
 def _is_reparse_entry(entry: os.DirEntry) -> bool:
-    """这个目录项是不是重解析点（交叉点、目录符号链接等链接类目录）。
+    """这个目录项是不是重解析点（交叉点、目录符号链接等链接类目录）。"""
+    from .fs_paths import is_reparse_entry
 
-    交叉点在 Windows 上 ``is_dir(follow_symlinks=False)`` 照样返回真，只看它就会
-    往链接指向的目录里递归，把别处的数据一起删掉，所以要单独看重解析点属性。
-    """
-    try:
-        st = entry.stat(follow_symlinks=False)
-    except OSError:
-        return False
-    attrs = int(getattr(st, "st_file_attributes", 0))
-    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
-    return bool(attrs & reparse_flag)
+    return is_reparse_entry(entry)
 
 
 def _is_reparse_path(path: str) -> bool:
-    """路径本身是不是重解析点，检查的是链接本身而不是它指向的目标。
+    """路径本身是不是重解析点，检查的是链接本身而不是它指向的目标。"""
+    from .fs_paths import is_reparse_point
 
-    Windows 交叉点和卷挂载点的 ``os.path.islink`` 为假、``os.path.isdir`` 为真，
-    只按这两个判断会把链接当成普通目录，递归进目标后删掉别处的数据。
-    用 ``lstat`` 读链接自身的属性，交叉点、目录符号链接、文件符号链接与卷挂载点
-    都会带重解析点标记；非 Windows 上该属性不存在时视为普通目录项。
-    """
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(getattr(st, "st_mode", 0)):
-        return True
-    attrs = int(getattr(st, "st_file_attributes", 0))
-    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
-    if attrs & reparse_flag:
-        return True
-    return bool(int(getattr(st, "st_reparse_tag", 0) or 0))
+    return is_reparse_point(path)
 
 
 def _delete_tree(path: str, counter: dict, on_progress: Any) -> None:
@@ -764,7 +825,12 @@ def delete_guarded(
         or path_matches_blacklist(check, blacklist)
     ):
         raise DeleteError("blacklist")
-    if not os.path.lexists(path):
+    probe_path = _extended_path(path)
+    if not (
+        os.path.lexists(probe_path)
+        if hasattr(os.path, "lexists")
+        else os.path.exists(probe_path)
+    ):
         raise DeleteError("missing")
     if permanent:
         delete_permanent(path, on_progress=on_progress)
@@ -819,7 +885,9 @@ def _shfile_delete(path: str, *, allow_undo: bool) -> None:
     op.hNameMappings = None
     op.lpszProgressTitle = None
 
-    shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+    shell32.SHFileOperationW.restype = ctypes.c_int
     ret = int(shell32.SHFileOperationW(ctypes.byref(op)))
     if ret != 0 or op.fAnyOperationsAborted:
         raise DeleteError(f"recycle:{ret}")

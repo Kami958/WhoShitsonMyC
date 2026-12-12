@@ -15,23 +15,44 @@ def _reset_lang():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_store(tmp_path):
-    """每个用例前把应用数据根指到临时目录，避免读写真实 settings.yaml。
+def _isolate_store(tmp_path, monkeypatch):
+    """每个用例前把应用数据根、已知文件夹及运行时状态全部隔离到临时目录。
 
-    指向走测试专用的数据目录设置，不经过当前运行账户解析；
-    settings.yaml、links.json、迁移历史与默认快照目录都跟着落到临时目录。
+    防止测试或其拉起的子进程绕过夹具读写本机真实 ``%LOCALAPPDATA%``、
+    ``runtime.json`` 与 ``install.json``。
     """
     from core import store
 
+    fake_home = tmp_path / "isolated-home"
+    fake_local = fake_home / "AppData" / "Local"
+    fake_local.mkdir(parents=True, exist_ok=True)
     data_root = tmp_path / "wsmc-test-data"
     data_root.mkdir(exist_ok=True)
+
+    monkeypatch.setenv("WSMC_HOME_DIR", str(fake_home))
+    monkeypatch.setenv("WSMC_LOCAL_APPDATA", str(fake_local))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
+    monkeypatch.setenv("WSMC_RUNTIME_FILE", str(data_root / "runtime.json"))
+    monkeypatch.setenv("WSMC_INSTALL_FILE", str(data_root / "install.json"))
+
+    store._current_user = None
     store.set_data_root_for_tests(str(data_root))
     store._data_wiped = False
     store.reset_settings_to_defaults(lang="en")
     store._scan_workers = store.default_scan_workers()
     store._compress_snapshots = False
     store._data_wiped = False
+
+    # 历史用例隔离：防止未显式注入 safety_risk_confirmer 的旧用例触发真实 Win32 置顶弹窗阻塞 pytest
+    from backend import service as backend_service_mod
+
+    monkeypatch.setattr(
+        backend_service_mod,
+        "show_native_safety_risk_confirm",
+        lambda _req, **_kw: {"decision": "accepted", "dont_remind": False},
+    )
     yield
+    store._current_user = None
     store._data_wiped = False
 
 

@@ -1,4 +1,4 @@
-"""应用日志、更新检查、AI 对话导入导出、卸载与收尾（JS-API Mixin）。"""
+"""应用日志、更新检查、卸载与收尾（JS-API Mixin）。"""
 
 from __future__ import annotations
 
@@ -46,6 +46,12 @@ class MiscMixin:
     # 本进程是被「立即重启」结束的：退出清理要跳过浏览器缓存，
     # 那时新进程可能已经在用同一个目录。
     _restarting = False
+    _uninstalled = False
+
+    def mark_uninstalled(self) -> dict:
+        """标记已完成卸载清理：随后关闭窗口时直接彻底退出前后端。"""
+        self._uninstalled = True
+        return {"ok": True}
 
     def list_perf_drives(self) -> dict:
         """列出本机固定磁盘，供性能参数按盘设置使用。
@@ -53,23 +59,9 @@ class MiscMixin:
         每项带该盘当前保存的三项参数，0 表示跟随默认。
         名字不能叫 list_fixed_drives：反查那边已有同名方法，同名会被它遮蔽。
         """
-        try:
-            from core.link_find import fixed_drives
+        from core.perf_probe import list_perf_drives as _list_perf_drives
 
-            roots = fixed_drives()
-        except Exception:  # noqa: BLE001 - 取不到盘符时按空表处理
-            roots = []
-        items = []
-        for root in roots:
-            letter = root[:1].upper()
-            perf = store.get_drive_perf(letter)
-            # 同时给出该盘真正生效的数值：没有单独设过的项会回落到全局默认，
-            # 界面拿它做输入框的初始显示，就不必在前端写一套可能过时的默认值。
-            eff = store.get_drive_effective(letter)
-            items.append(
-                {"letter": letter, "root": root, **perf, "effective": eff}
-            )
-        return {"drives": items, "cpu_count": os.cpu_count() or 1}
+        return _list_perf_drives()
 
     def get_app_log(self, limit: int = 400) -> dict:
         """返回进程内内存日志（旧→新）。不落盘；导出另走 export。"""
@@ -103,6 +95,23 @@ class MiscMixin:
         全部内容。False 时仅删 settings.yaml。
         **不**删除用户自选的外部快照目录，也**不**删除程序本身。
         """
+        self._close_diff_locked()
+        task_removed = False
+        task_warning = ""
+        try:
+            from core import win_task
+
+            st = win_task.query_task_status()
+            if st.get("installed"):
+                unreg = win_task.unregister_background_task()
+                task_removed = bool(unreg.get("removed") or unreg.get("ok"))
+                if not task_removed:
+                    task_warning = i18n.t(
+                        "未能移除开机自启计划任务（可能需要管理员权限），请手动以管理员身份移除。",
+                        "Could not remove the startup scheduled task (administrator rights may be required).",
+                    )
+        except Exception as exc:  # noqa: BLE001
+            applog.warn(f"uninstall task cleanup failed: {exc}")
         try:
             result = store.wipe_app_data(delete_data=bool(delete_data))
         except Exception as exc:  # noqa: BLE001
@@ -126,12 +135,22 @@ class MiscMixin:
             applog.warn(
                 f"Uninstall cleanup partial errors={len(result.get('errors') or [])}"
             )
-        out = {"ok": bool(result.get("ok")), **result}
+        out = {
+            "ok": bool(result.get("ok")),
+            "task_removed": task_removed,
+            "task_warning": task_warning,
+            **result,
+        }
         return out
 
-    def quit_app(self) -> dict:
-        """卸载完成后关闭窗口并退出进程。"""
-        applog.info("quit_app requested")
+    def quit_app(self, stop_backend: bool = True, force: bool = False) -> dict:
+        """关闭窗口并退出进程；卸载或拒绝风险确认时可强制关闭外部常驻后端。"""
+        applog.info(f"quit_app requested stop_backend={bool(stop_backend)} force={bool(force)}")
+        if stop_backend and not getattr(self, "_owns_backend", True):
+            res = self.request_backend_shutdown(force=bool(force))
+            if not force and res.get("code") == "BUSY":
+                return res
+        self._allow_close = True
         win = self._window
         if win is not None:
             try:
@@ -141,6 +160,35 @@ class MiscMixin:
                 return {"error": str(exc)}
         return {"ok": True}
 
+    def confirm_close_action(self, action: str = "tray", remember: bool = False) -> dict:
+        """响应关闭主窗口弹窗的选择：tray 只关或休眠 GUI 窗口，exit 同时停止后台服务。"""
+        act = str(action or "tray").strip().lower()
+        if act == "exit":
+            res = self.request_backend_shutdown()
+            if res.get("code") == "BUSY":
+                return res
+        win = self._window
+        if (
+            act == "tray"
+            and win is not None
+            and hasattr(win, "suspend_to_tray")
+            and callable(getattr(self, "get_backend_tray_keep_alive", None))
+            and self.get_backend_tray_keep_alive()
+        ):
+            try:
+                win.suspend_to_tray()
+                return {"ok": True, "action": act, "remember": bool(remember), "suspended": True}
+            except Exception as exc:  # noqa: BLE001
+                applog.exception("confirm_close_action window.suspend_to_tray failed", exc)
+        self._allow_close = True
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception as exc:  # noqa: BLE001
+                applog.exception("confirm_close_action window.destroy failed", exc)
+                return {"error": str(exc)}
+        return {"ok": True, "action": act, "remember": bool(remember)}
+
     def restart_app(self) -> dict:
         """重新启动程序：放掉单实例锁、拉起一个新进程、关闭当前窗口。
 
@@ -149,17 +197,67 @@ class MiscMixin:
         执行，锁还握着的话新进程会判定重复启动直接退出。拉起之后还要确认
         新进程真的活着再关窗，否则它自己起不来时两个进程会一起消失。
         """
-        exe = sys.executable or ""
-        if not exe:
+        from backend.daemon import _base_launch_cmd, clean_pyinstaller_env
+
+        base_cmd = _base_launch_cmd()
+        if not base_cmd or not base_cmd[0]:
             return {"error": i18n.t(
                 "无法确定程序所在位置，请手动重新打开。",
                 "Cannot locate the program; please reopen it manually.",
             )}
+        win_ref = getattr(self, "_window", None)
+        set_skip_cleanup = getattr(win_ref, "set_skip_storage_cleanup", None)
+        if not getattr(self, "_owns_backend", True):
+            # 双进程模式下重启前先置 _restarting 防止 SSE backend-shutdown 或原生退出清掉新进程 WebView2 缓存，
+            # 再优雅停掉旧后端并等待旧端口完全关闭。
+            self._restarting = True
+            self._allow_close = True
+            if callable(set_skip_cleanup):
+                set_skip_cleanup(True)
+            sd_res = self.request_backend_shutdown(
+                timeout=2.0, reason="restart", close_gui=False
+            )
+            if sd_res.get("code") == "BUSY":
+                self._restarting = False
+                self._allow_close = False
+                if callable(set_skip_cleanup):
+                    set_skip_cleanup(False)
+                return sd_res
+            old_port = int(getattr(self, "_backend_port", 0) or 0)
+            if old_port > 0:
+                from backend.runtime_state import probe_backend_health
+
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if probe_backend_health(old_port, timeout=0.25) is None:
+                        break
+                    time.sleep(0.05)
         bootstrap._release_single_instance()
+        # 过滤掉内部双进程子标志，让重启后的新进程按完整入口启动
+        clean_args: list[str] = []
+        skip_next = False
+        for arg in list(sys.argv[1:]):
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "--backend-port":
+                skip_next = True
+                continue
+            if arg in ("--gui", "--backend", "--no-tray"):
+                continue
+            clean_args.append(arg)
+        if callable(set_skip_cleanup):
+            set_skip_cleanup(True)
         try:
-            proc = subprocess.Popen([exe] + list(sys.argv[1:]), close_fds=True)
+            proc = subprocess.Popen(
+                base_cmd + clean_args, close_fds=True, env=clean_pyinstaller_env()
+            )
         except OSError as exc:
             # 拉不起来就把锁重新握回来，当前实例仍是唯一实例
+            self._restarting = False
+            self._allow_close = False
+            if callable(set_skip_cleanup):
+                set_skip_cleanup(False)
             bootstrap._acquire_single_instance()
             applog.exception("restart failed", exc)
             return {"error": exc.strerror or str(exc)}
@@ -167,6 +265,10 @@ class MiscMixin:
             # 新进程自己起不来（正是这个按钮要救的解包环境损坏场景）：
             # 锁已经放掉、窗口还没关，必须把锁握回来并留在当前窗口，
             # 否则两个进程一起消失，用户看到程序凭空不见。
+            self._restarting = False
+            self._allow_close = False
+            if callable(set_skip_cleanup):
+                set_skip_cleanup(False)
             bootstrap._acquire_single_instance()
             applog.warn(f"restart target exited early | code={proc.poll()}")
             return {
@@ -186,6 +288,7 @@ class MiscMixin:
 
     def _restart_close_window(self) -> None:
         """重启时的收尾：关闭窗口让主循环自然结束。"""
+        self._allow_close = True
         win = self._window
         if win is None:
             return
@@ -220,7 +323,13 @@ class MiscMixin:
             return {"cancelled": True}
         if not path.lower().endswith(".txt"):
             path = path + ".txt"
-        text = applog.format_export()
+        text = ""
+        if not getattr(self, "_owns_backend", True) and getattr(self, "_backend_port", 0) > 0:
+            st, body = self._post_backend_json("/api/cmd/log.format_export", {}, timeout=3.0)
+            if st == 200 and body.get("ok"):
+                text = str((body.get("data") or {}).get("text") or "")
+        if not text:
+            text = applog.format_export()
         try:
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
@@ -230,89 +339,6 @@ class MiscMixin:
                 f"写入日志失败：{exc}", f"Failed to write log: {exc}")}
         applog.info("Log exported")
         return {"ok": True, "path": path, "bytes": len(text.encode("utf-8"))}
-
-    def export_ai_chat(self, content: str = "") -> dict:
-        """弹出「另存为」导出 AI 对话 JSON 文本。"""
-        body = content if isinstance(content, str) else str(content or "")
-        if not body.strip():
-            return {"error": i18n.t("没有可导出的对话", "No conversation to export")}
-        if self._window is None:
-            return {"error": i18n.t("窗口未就绪", "Window is not ready")}
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        default_name = f"WhoShitsOnMyC-ai-chat-{stamp}.json"
-        file_types = ("JSON files (*.json)", "All files (*.*)")
-        try:
-            paths = dialogs.create_file_dialog(
-                self._window,
-                "save",
-                save_filename=default_name,
-                file_types=file_types,
-            )
-        except dialogs.DialogError:
-            return {"error": i18n.t(
-                "无法打开保存窗口，请稍后重试。",
-                "Cannot open the save window. Try again later.",
-            )}
-        if not paths:
-            return {"cancelled": True}
-        path = paths[0]
-        if not path:
-            return {"cancelled": True}
-        if not path.lower().endswith(".json"):
-            path = path + ".json"
-        try:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(body)
-        except OSError as exc:
-            applog.exception("export_ai_chat write failed", exc)
-            return {"error": i18n.t(
-                f"写入对话失败：{exc}", f"Failed to write chat: {exc}")}
-        applog.info(f"AI chat exported | bytes={len(body.encode('utf-8'))}")
-        return {"ok": True, "path": path, "bytes": len(body.encode("utf-8"))}
-
-    def import_ai_chat(self) -> dict:
-        """弹出打开对话框，读取 AI 对话 JSON 文本（最大约 2MB）。"""
-        if self._window is None:
-            return {"error": i18n.t("窗口未就绪", "Window is not ready")}
-        file_types = ("JSON files (*.json)", "All files (*.*)")
-        try:
-            paths = dialogs.create_file_dialog(
-                self._window,
-                "open",
-                file_types=file_types,
-            )
-        except dialogs.DialogError:
-            return {"error": i18n.t(
-                "无法打开文件选择窗口，请稍后重试。",
-                "Cannot open the file selection window. Try again later.",
-            )}
-        if not paths:
-            return {"cancelled": True}
-        path = paths[0]
-        if not path:
-            return {"cancelled": True}
-        max_bytes = 2 * 1024 * 1024
-        try:
-            size = os.path.getsize(path)
-            if size > max_bytes:
-                return {"error": i18n.t(
-                    "对话文件过大（上限 2MB）",
-                    "Chat file is too large (max 2MB)",
-                )}
-            with open(path, "r", encoding="utf-8") as f:
-                text = f.read()
-        except OSError as exc:
-            applog.exception("import_ai_chat read failed", exc)
-            return {"error": i18n.t(
-                f"读取对话失败：{exc}", f"Failed to read chat: {exc}")}
-        except UnicodeError as exc:
-            applog.exception("import_ai_chat decode failed", exc)
-            return {"error": i18n.t(
-                "对话文件编码无效，请使用 UTF-8",
-                "Invalid chat file encoding; use UTF-8",
-            )}
-        applog.info(f"AI chat import read | bytes={len(text.encode('utf-8'))}")
-        return {"ok": True, "path": path, "text": text}
 
     # ---- 设置 -----------------------------------------------------------
 
@@ -453,10 +479,6 @@ class MiscMixin:
                 applog.info(
                     f"auto update check | update available: {res.get('latest')}"
                 )
-                # 查到了但用户关掉了提示：不亮红点、不改窗口标题，
-                # 手动点「检查更新」仍然照常给结果
-                if not store.get_update_badge():
-                    return
                 bootstrap._update_available = True
                 self._refresh_window_title()
                 # 同时告知界面，让侧栏底部的 GitHub 按钮亮起红点；
@@ -479,19 +501,63 @@ class MiscMixin:
             return
         try:
             import ctypes
+            from ctypes import wintypes
 
             IMAGE_ICON = 1
             LR_LOADFROMFILE = 0x0010
             LR_DEFAULTSIZE = 0x0040
             WM_SETICON = 0x0080
             ICON_SMALL, ICON_BIG = 0, 1
-            user32 = ctypes.windll.user32
-            hicon = user32.LoadImageW(
-                None, ico_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+            SM_CXICON, SM_CYICON = 11, 12
+            SM_CXSMICON, SM_CYSMICON = 49, 50
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+
+            from core.win_env import get_dpi, get_metric_for_dpi
+
+            dpi = get_dpi(hwnd=hwnd, user32=user32)
+            sm_w = get_metric_for_dpi(SM_CXSMICON, dpi, fallback=16, user32=user32)
+            sm_h = get_metric_for_dpi(SM_CYSMICON, dpi, fallback=16, user32=user32)
+            bg_w = get_metric_for_dpi(SM_CXICON, dpi, fallback=32, user32=user32)
+            bg_h = get_metric_for_dpi(SM_CYICON, dpi, fallback=32, user32=user32)
+            hicon_sm = user32.LoadImageW(
+                None, ico_path, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE
             )
-            if hicon:
-                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon)
-                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
+            hicon_big = user32.LoadImageW(
+                None, ico_path, IMAGE_ICON, bg_w, bg_h, LR_LOADFROMFILE
+            )
+            if not hicon_big:
+                hicon_big = user32.LoadImageW(
+                    None, ico_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+                )
+            if hicon_sm or hicon_big:
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_sm or hicon_big)
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big or hicon_sm)
+                user32.DestroyIcon.argtypes = [wintypes.HICON]
+                user32.DestroyIcon.restype = wintypes.BOOL
+                prev_icons = getattr(self, "_win_hicons", ())
+                for old_h in prev_icons:
+                    if old_h and old_h not in (hicon_sm, hicon_big):
+                        try:
+                            user32.DestroyIcon(old_h)
+                        except Exception:  # noqa: BLE001
+                            pass
+                self._win_hicons = tuple(h for h in (hicon_sm, hicon_big) if h)
         except Exception:  # noqa: BLE001 - 图标是锦上添花，失败不影响使用
             pass
 
@@ -507,6 +573,121 @@ class MiscMixin:
                 self._window.title = title
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            self._emit("window-title", {"title": title})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_custom_titlebar_mode(self, enabled: bool) -> None:
+        """切换主窗口的自绘/原生标题栏状态，并在从自绘切回原生时恢复系统标题栏深浅色。"""
+        win = getattr(self, "_window", None)
+        if win is None:
+            return
+        target = bool(enabled)
+        prev = bool(getattr(win, "_custom_titlebar", False))
+        if prev == target:
+            return
+        fn = getattr(win, "set_custom_titlebar", None)
+        if callable(fn):
+            try:
+                fn(target)
+            except Exception:  # noqa: BLE001
+                pass
+        if not target:
+            tb = getattr(self, "_titlebar", None)
+            if tb is not None and hasattr(tb, "apply"):
+                try:
+                    tb.apply(bool(getattr(tb, "dark", False)), force_nudge=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def set_custom_titlebar(self, enabled: bool) -> dict:
+        """前端预览/切换时动态切换自绘或原生标题栏。"""
+        parsed = store._as_bool(enabled)
+        target = bool(enabled) if parsed is None else parsed
+        try:
+            self._sync_custom_titlebar_mode(target)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "custom_titlebar": target}
+
+    def set_window_bg_color(self, color: str) -> dict:
+        """同步主窗口背景画刷颜色（严格校验合法 HEX）。"""
+        raw = str(color or "").strip()
+        if not raw.startswith("#") or len(raw) not in (4, 7):
+            return {"ok": False, "error": "invalid color"}
+        try:
+            int(raw[1:], 16)
+        except ValueError:
+            return {"ok": False, "error": "invalid color"}
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "set_background_color", None)
+        if callable(fn):
+            try:
+                fn(raw)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def window_minimize(self) -> dict:
+        """自绘标题栏：最小化窗口。"""
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "minimize", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def window_toggle_maximize(self) -> dict:
+        """自绘标题栏：切换最大化与还原。"""
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "toggle_maximize", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def window_close(self) -> dict:
+        """自绘标题栏：触发标准窗口关闭（完整保留关闭弹窗与托盘拦截）。"""
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "request_close", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def window_start_drag(self) -> dict:
+        """自绘标题栏：启动原生窗口拖拽（支持 Aero Snap 贴边分屏）。"""
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "start_drag", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def window_is_maximized(self) -> dict:
+        """查询窗口当前最大化状态与标题文案。"""
+        win = getattr(self, "_window", None)
+        fn = getattr(win, "is_maximized", None)
+        maximized = False
+        if callable(fn):
+            try:
+                maximized = bool(fn())
+            except Exception:  # noqa: BLE001
+                maximized = False
+        return {
+            "ok": True,
+            "maximized": maximized,
+            "title": _window_title(),
+        }
 
     def _shutdown(self) -> None:
         """窗口关闭后、解释器退出前的收尾清理。
@@ -518,6 +699,15 @@ class MiscMixin:
         ``webview.start()`` 返回后调用，先于 atexit 执行。
         设置页关闭「临时文件清理」时不删，文件留给下次启动或手动处理。
         """
+        # 取消尚未触发的窗口尺寸防抖定时器，防止退出或卸载清理后回写 settings.yaml
+        try:
+            with self._window_size_lock:
+                if self._window_size_timer is not None:
+                    self._window_size_timer.cancel()
+                    self._window_size_timer = None
+                self._pending_window_size = None
+        except Exception:  # noqa: BLE001
+            pass
         cleanup = store.get_temp_cleanup()
         try:
             with self._diff_lock:

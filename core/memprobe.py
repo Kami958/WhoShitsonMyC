@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import os
+import sys
 import threading
 import time
 
@@ -50,8 +51,28 @@ class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
     ]
 
 
+class _VM_COUNTERS_EX2(ctypes.Structure):
+    _fields_ = [
+        ("PeakVirtualSize", ctypes.c_size_t),
+        ("VirtualSize", ctypes.c_size_t),
+        ("PageFaultCount", wt.ULONG),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+        ("PrivateWorkingSetSize", ctypes.c_size_t),
+        ("SharedCommitUsage", ctypes.c_uint64),
+    ]
+
+
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+_ntdll = ctypes.WinDLL("ntdll")
 
 _kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
 _kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
@@ -60,6 +81,13 @@ _kernel32.Process32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTR
 _kernel32.OpenProcess.restype = ctypes.c_void_p
 _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    ctypes.c_void_p,
+    wt.DWORD,
+    wt.LPWSTR,
+    ctypes.POINTER(wt.DWORD),
+]
+_kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
 _kernel32.GetSystemTimes.argtypes = [
     ctypes.POINTER(wt.FILETIME),
     ctypes.POINTER(wt.FILETIME),
@@ -70,6 +98,14 @@ _psapi.GetProcessMemoryInfo.argtypes = [
     ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX),
     wt.DWORD,
 ]
+_ntdll.NtQueryInformationProcess.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wt.ULONG,
+    ctypes.POINTER(wt.ULONG),
+]
+_ntdll.NtQueryInformationProcess.restype = ctypes.c_long
 
 # ---- 内部状态 ----------------------------------------------------------
 
@@ -140,7 +176,7 @@ def _process_pairs() -> list[tuple[int, int, str]]:
     return pairs
 
 
-def _private_of(pid: int) -> int:
+def _memory_of(pid: int, *, working_set: bool = False) -> int:
     handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return 0
@@ -151,19 +187,22 @@ def _private_of(pid: int) -> int:
             handle, ctypes.byref(counters), counters.cb
         ):
             return 0
-        return int(counters.PrivateUsage)
+        return int(counters.WorkingSetSize if working_set else counters.PrivateUsage)
     finally:
         _kernel32.CloseHandle(handle)
 
 
-def _tree_bytes(root_pid: int | None, include_root: bool) -> int:
-    """根进程（及其后代的）私有内存合计，单位字节。
+def _private_of(pid: int) -> int:
+    return _memory_of(pid, working_set=False)
 
-    include_root 为假时只算后代进程，用于测量解析进程自身的开销：
-    主进程在解析阶段自己要收结果、建父子关系表，把这部分摊到每个
-    解析进程上会把「每进程内存」算得远远偏大。
-    另外只有与主程序同名的后代才算进来：界面框架会拉起自己的一批
-    子进程，那部分占用与解析无关，算进去会把每进程内存抬得很高。
+
+def _tree_bytes(
+    root_pid: int | None, include_root: bool, *, working_set: bool = False
+) -> int:
+    """根进程（及其后代的）内存合计，单位字节。
+
+    include_root 为假时只算后代进程；working_set 为真时读取物理工作集，
+    用于准确包含匿名内存映射（mmap）承载的 MFT 双缓冲。
     """
     root = os.getpid() if root_pid is None else int(root_pid)
     kids: dict[int, list[int]] = {}
@@ -173,7 +212,7 @@ def _tree_bytes(root_pid: int | None, include_root: bool) -> int:
         names[pid] = name
     root_name = names.get(root, "")
 
-    total = _private_of(root) if include_root else 0
+    total = _memory_of(root, working_set=working_set) if include_root else 0
     seen = {root}
     stack = list(kids.get(root, []))
     while stack:
@@ -185,17 +224,87 @@ def _tree_bytes(root_pid: int | None, include_root: bool) -> int:
         seen.add(pid)
         # 只累加与主程序同名的进程；界面框架自己拉起的子进程不算解析开销
         if include_root or not root_name or names.get(pid) == root_name:
-            total += _private_of(pid)
+            total += _memory_of(pid, working_set=working_set)
         stack.extend(kids.get(pid, []))
     return total
 
 
-def tree_private_bytes(root_pid: int | None = None) -> int:
-    """当前进程及其所有后代进程的私有内存合计，单位字节。
+def _private_working_set_of(pid: int) -> int:
+    """读取单个进程的专用工作集字节数（与 Windows 任务管理器「进程」页口径一致）。"""
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return 0
+    try:
+        vm = _VM_COUNTERS_EX2()
+        ret_len = wt.ULONG(0)
+        status = _ntdll.NtQueryInformationProcess(
+            handle, 3, ctypes.byref(vm), ctypes.sizeof(vm), ctypes.byref(ret_len)
+        )
+        if status >= 0 and vm.PrivateWorkingSetSize > 0:
+            return int(vm.PrivateWorkingSetSize)
+    finally:
+        _kernel32.CloseHandle(handle)
+    return _memory_of(pid, working_set=True)
 
-    共享内存在每个解析进程里各映射一次，用私有内存累加不会把它重复计算。
-    """
-    return _tree_bytes(root_pid, True)
+
+def _image_path_of(pid: int) -> str:
+    """查询指定 PID 的可执行文件完整路径（规范化小写），失败返回空串。"""
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(len(buf))
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.normcase(os.path.abspath(buf.value))
+        return ""
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def tree_private_bytes(root_pid: int | None = None) -> int:
+    """当前进程及其所有后代进程的私有内存合计，单位字节。"""
+    return _tree_bytes(root_pid, True, working_set=False)
+
+
+def tree_working_set_bytes(root_pid: int | None = None) -> int:
+    """当前进程及其所有后代进程的物理工作集合计，单位字节（含匿名 mmap 缓冲）。"""
+    return _tree_bytes(root_pid, True, working_set=True)
+
+
+def app_private_working_set_bytes() -> int:
+    """软件全部相关进程（后台、脱离的界面、WebView 子进程及扫描进程）的专用工作集总和。"""
+    if os.name != "nt":
+        return 0
+    self_pid = os.getpid()
+    kids: dict[int, list[int]] = {}
+    names: dict[int, str] = {}
+    for pid, ppid, name in _process_pairs():
+        kids.setdefault(ppid, []).append(pid)
+        names[pid] = name
+
+    seeds: set[int] = {self_pid}
+    if getattr(sys, "frozen", False):
+        self_exe = os.path.normcase(os.path.abspath(sys.executable))
+        self_name = os.path.basename(self_exe).lower()
+        for pid, name in names.items():
+            if name != self_name:
+                continue
+            img = _image_path_of(pid)
+            if not img or img == self_exe:
+                seeds.add(pid)
+
+    total = 0
+    seen: set[int] = set()
+    stack = list(seeds)
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total += _private_working_set_of(pid)
+        stack.extend(kids.get(pid, []))
+    return total
 
 
 def children_private_bytes(root_pid: int | None = None) -> int:

@@ -9,7 +9,10 @@ from .differ_pkg import (
     DiffError,
     DiffRootMismatch,
     SearchCancelled,
+    build_diff_summary,
     compare_snapshots,
+    fallback_reason_for_meta,
+    matches_diff_filter,
 )
 from .differ_pkg.links import _LINK_CANDIDATE_SQL, _LINK_REL_BATCH
 from .differ_pkg.hitspaths import _hits_with_paths
@@ -19,7 +22,10 @@ __all__ = [
     "DiffError",
     "DiffRootMismatch",
     "SearchCancelled",
+    "build_diff_summary",
     "compare_snapshots",
+    "fallback_reason_for_meta",
+    "matches_diff_filter",
     "_LINK_CANDIDATE_SQL",
     "_LINK_REL_BATCH",
     "_hits_with_paths",

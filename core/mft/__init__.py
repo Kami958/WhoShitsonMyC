@@ -16,10 +16,16 @@
 
 from __future__ import annotations
 
-from .scan import MftUnavailable, is_mft_eligible, scan_mft_to_snapshot
+from .scan import (
+    MftUnavailable,
+    can_read_mft_volume,
+    is_mft_eligible,
+    scan_mft_to_snapshot,
+)
 
 __all__ = [
     "MftUnavailable",
+    "can_read_mft_volume",
     "is_mft_eligible",
     "scan_mft_to_snapshot",
 ]

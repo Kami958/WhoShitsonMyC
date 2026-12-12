@@ -44,8 +44,13 @@ def _save(entries: list[dict]) -> None:
     os.replace(tmp, path)
 
 
-def begin_switch(src: str, aside: str, dst: str) -> str:
-    """在改名让位之前记一条；返回记录编号。
+def begin_switch(src: str, aside: str, dst: str, *, kind: str = "migrate") -> str:
+    """在切换临界窗口之前记一条；返回记录编号。
+
+    ``kind`` 区分场景：
+    - ``migrate``：原目录改名让位到 ``aside``，准备在 ``src`` 建链指向 ``dst``；
+    - ``remigrate``：删掉旧链接 ``src``，准备建新链指向 ``dst``，原目标保存在 ``aside``；
+    - ``restore``：删掉链接 ``src``，准备把临时还原目录 ``aside`` 改名为 ``src``，原目标在 ``dst``。
 
     写不进去只记日志，不阻断迁移：日志是恢复辅助，不是迁移的前置条件。
     """
@@ -54,6 +59,7 @@ def begin_switch(src: str, aside: str, dst: str) -> str:
     entries.append(
         {
             "id": entry_id,
+            "kind": str(kind or "migrate"),
             "src": src,
             "aside": aside,
             "dst": dst,
@@ -112,23 +118,64 @@ def recover(entry_id: str, *, action: str) -> dict:
     if action not in ("restore", "keep"):
         return {"ok": False, "code": "invalid_action"}
 
+    kind = str(target.get("kind") or "migrate")
     src = str(target.get("src") or "")
     aside = str(target.get("aside") or "")
+    dst = str(target.get("dst") or "")
     if action == "restore":
-        if not src or not aside:
+        if not src or (not aside and not dst):
             return {"ok": False, "code": "invalid"}
         if os.path.lexists(src):
             return {"ok": False, "code": "src_exists"}
-        if not os.path.isdir(aside):
-            return {"ok": False, "code": "backup_missing"}
-        try:
-            os.rename(aside, src)
-        except OSError as exc:
-            applog.warn(
-                "migration journal restore failed"
-                f" | reason={type(exc).__name__}"
-            )
-            return {"ok": False, "code": "os"}
+        if kind == "remigrate":
+            # 再次迁移删旧链后崩溃：重建指向旧目标（aside）的目录联接
+            if not aside or not os.path.isdir(aside):
+                return {"ok": False, "code": "backup_missing"}
+            try:
+                from . import fs_migrate
+
+                fs_migrate._create_junction(aside, src)  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                applog.warn(
+                    "remigrate journal restore failed"
+                    f" | reason={type(exc).__name__}"
+                )
+                return {"ok": False, "code": "os"}
+        elif kind == "restore":
+            # 还原删链后崩溃：优先把已校验好的临时目录 aside 改名回 src，否则重建指回 dst 的联接
+            if aside and os.path.isdir(aside):
+                try:
+                    os.rename(aside, src)
+                except OSError as exc:
+                    applog.warn(
+                        "restore journal rename failed"
+                        f" | reason={type(exc).__name__}"
+                    )
+                    return {"ok": False, "code": "os"}
+            elif dst and os.path.isdir(dst):
+                try:
+                    from . import fs_migrate
+
+                    fs_migrate._create_junction(dst, src)  # noqa: SLF001
+                except Exception as exc:  # noqa: BLE001
+                    applog.warn(
+                        "restore journal relink failed"
+                        f" | reason={type(exc).__name__}"
+                    )
+                    return {"ok": False, "code": "os"}
+            else:
+                return {"ok": False, "code": "backup_missing"}
+        else:
+            if not aside or not os.path.isdir(aside):
+                return {"ok": False, "code": "backup_missing"}
+            try:
+                os.rename(aside, src)
+            except OSError as exc:
+                applog.warn(
+                    "migration journal restore failed"
+                    f" | reason={type(exc).__name__}"
+                )
+                return {"ok": False, "code": "os"}
 
     finish_switch(entry_id)
     return {"ok": True, "code": "ok", "src": src, "aside": aside}

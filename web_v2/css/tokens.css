@@ -1,0 +1,242 @@
+/* WhoShitsOnMyC v2 Design Tokens, Base Reset, Scrollbars & Motion Gate
+ * 100% 独立设计系统，1:1 提炼自 preview/ui-redesign-preview.html。
+ */
+
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+  interpolate-size: allow-keywords;
+  --v2-app-bg: #eef2f6;
+  --v2-surface-1: #ffffff;
+  --v2-surface-2: #f6f8fb;
+  --v2-surface-3: #e9eef5;
+  --v2-row-hover: #edf2f8;
+  --v2-hover: rgba(15, 23, 42, 0.055);
+  --v2-active: rgba(15, 23, 42, 0.095);
+  --v2-border: rgba(15, 23, 42, 0.105);
+  --v2-border-strong: rgba(15, 23, 42, 0.185);
+
+  --v2-text-1: #0f172a;
+  --v2-text-2: #334155;
+  --v2-text-3: #526075;
+
+  --v2-accent: #2563eb;
+  --v2-on-accent: #ffffff;
+  --v2-grow: #dc2626;
+  --v2-shrink: #15803d;
+  --v2-old: #b45309;
+  --v2-warn: #b45309;
+  --v2-purple: #7c3aed;
+  --v2-teal: #0e7490;
+
+  --v2-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.055), 0 1px 1px rgba(15, 23, 42, 0.03);
+  --v2-shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.10), 0 2px 6px -1px rgba(15, 23, 42, 0.045);
+  --v2-shadow-lg: 0 22px 48px -10px rgba(15, 23, 42, 0.18), 0 4px 14px -2px rgba(15, 23, 42, 0.06);
+
+  --v2-scroll-thumb: #718096;
+  --v2-scroll-track: transparent;
+
+  --v2-r-sm: 6px;
+  --v2-r-md: 8px;
+  --v2-r-lg: 12px;
+  --v2-r-pill: 999px;
+
+  --v2-titlebar-h: 36px;
+  --v2-topbar-h: 54px;
+  --mp-scale: 1;
+  --ease-out-cubic: cubic-bezier(0.33, 1, 0.68, 1);
+  --ease-in-out-cubic: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+
+  /* 语义映射 + 支持用户自定义颜色 --user-* */
+  --bg: var(--user-surface, var(--v2-surface-1));
+  --bg-side: var(--user-app-bg, var(--v2-app-bg));
+  --bg-hover: var(--v2-hover);
+  --bg-active: var(--v2-active);
+  --border: var(--v2-border);
+  --border-soft: var(--v2-border);
+  --border-strong: var(--v2-border-strong);
+  --text: var(--v2-text-1);
+  --text-dim: var(--v2-text-2);
+  --text-muted: var(--v2-text-3);
+  --accent: var(--user-accent, var(--v2-accent));
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, #000000);
+  --grow: var(--user-grow, var(--v2-grow));
+  --shrink: var(--user-shrink, var(--v2-shrink));
+  --old: var(--v2-old);
+  --new: var(--accent);
+  --warn: var(--v2-warn);
+  --row-hover-solid: var(--v2-row-hover);
+  --shadow: var(--v2-shadow-lg);
+  --backdrop: rgba(10, 14, 22, 0.42);
+
+  /* 业务操作色与设置排版变量 */
+  --op-migrate: var(--accent);
+  --op-restore: var(--v2-teal);
+  --op-delbackup: #bc4c00;
+  --op-delold: var(--grow);
+  --op-linkfind: var(--text-muted);
+  --tag-purple: var(--v2-purple);
+  --badge-ok: #12622a;
+  --badge-fail: #a91d28;
+  --badge-warn: #774f00;
+  --badge-purple: #6b3fb8;
+
+  --set-body: 13.5px;
+  --set-note: 12px;
+  --set-note-color: var(--text-dim);
+  --set-tag: 11px;
+  --set-title: 15.5px;
+  --set-gap-sm: 4px;
+  --set-gap: 8px;
+  --set-pad: 16px;
+  --set-ctrl: 28px;
+  --set-radius: var(--v2-r-sm);
+
+  accent-color: var(--accent);
+  scrollbar-color: var(--v2-scroll-thumb) var(--v2-scroll-track);
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --v2-app-bg: #0c0e12;
+  --v2-surface-1: #151921;
+  --v2-surface-2: #1a1f29;
+  --v2-surface-3: #232936;
+  --v2-row-hover: #1f2531;
+  --v2-hover: rgba(255, 255, 255, 0.06);
+  --v2-active: rgba(255, 255, 255, 0.11);
+  --v2-border: rgba(255, 255, 255, 0.095);
+  --v2-border-strong: rgba(255, 255, 255, 0.17);
+
+  --v2-text-1: #f1f5f9;
+  --v2-text-2: #b8c2d2;
+  --v2-text-3: #8592a6;
+
+  --v2-accent: #4f8cff;
+  --v2-grow: #f87171;
+  --v2-shrink: #4ade80;
+  --v2-old: #f59e0b;
+  --v2-warn: #fbbf24;
+  --v2-purple: #a78bfa;
+  --v2-teal: #22d3ee;
+
+  --v2-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --v2-shadow-md: 0 10px 28px -4px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --v2-shadow-lg: 0 26px 56px -10px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.07);
+
+  --v2-scroll-thumb: #64748b;
+  --v2-scroll-track: transparent;
+  --accent-hover: color-mix(in srgb, var(--accent) 86%, #ffffff);
+  --op-delbackup: #e0913f;
+  --badge-ok: #4ade80;
+  --badge-fail: #f87171;
+  --badge-warn: #fbbf24;
+  --badge-purple: #a78bfa;
+}
+
+html[data-radius="compact"] {
+  --v2-r-sm: 4px;
+  --v2-r-md: 6px;
+  --v2-r-lg: 8px;
+}
+html[data-radius="round"] {
+  --v2-r-sm: 8px;
+  --v2-r-md: 12px;
+  --v2-r-lg: 16px;
+}
+
+/* 基础重置 */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden], .hidden { display: none !important; }
+
+button, input, select, textarea {
+  font-family: inherit;
+  font-variant-numeric: inherit;
+  font-feature-settings: inherit;
+}
+
+html, body { height: 100%; }
+
+html {
+  background: var(--bg-side);
+  color: var(--text);
+}
+
+body {
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-side);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.old-c { color: var(--old); }
+.new-c { color: var(--new); }
+.spacer { flex: 1; }
+.rd-svg { width: 15px; height: 15px; flex-shrink: 0; display: block; }
+
+/* 细槽稳定滚动条 */
+.tree-wrap,
+.snapshot-list,
+.search-list,
+.pending-list,
+.link-list,
+.link-queue-list,
+.link-history-list,
+.v2-miller-left,
+.v2-miller-body,
+.settings-body {
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--v2-scroll-thumb) var(--v2-scroll-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .tree-wrap,
+  .snapshot-list,
+  .search-list,
+  .pending-list,
+  .link-list,
+  .link-queue-list,
+  .link-history-list,
+  .v2-miller-left,
+  .v2-miller-body,
+  .settings-body {
+    scrollbar-width: auto;
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--v2-scroll-thumb); border-radius: 999px; }
+  ::-webkit-scrollbar-track { background: var(--v2-scroll-track); }
+}
+
+/* 一键关闭所有动画总闸（含系统 prefers-reduced-motion 自动兜底） */
+html[data-reduce-motion="true"] {
+  --mp-scale: 0;
+}
+html[data-reduce-motion="true"] *:not(.scan-spinner):not(.child-loading):not(.rd-spinner-ring),
+html[data-reduce-motion="true"] *:not(.scan-spinner):not(.child-loading):not(.rd-spinner-ring)::before,
+html[data-reduce-motion="true"] *:not(.scan-spinner):not(.child-loading):not(.rd-spinner-ring)::after {
+  animation-name: none !important;
+  transition-property: color, background-color, border-color, box-shadow !important;
+  transition-duration: 0s !important;
+  scroll-behavior: auto !important;
+}
+html[data-reduce-motion="true"] .node.flash-hit {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg)) !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-reduce-motion="false"]) {
+    --mp-scale: 0;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}

@@ -256,3 +256,57 @@ def test_lone_surrogate_name_does_not_break_scan(make_tree, tmp_path, snapshot_m
     assert entries["ok.txt"].size == 40
     assert meta.file_count == 2
     assert meta.total_size == 100
+
+
+def test_multithreaded_scan_preserves_parent_id_order_and_dense_ids(make_tree, tmp_path):
+    """多线程常规遍历须严格保持 parent_id < id 且无尾号空洞，对接增量对比筛选准确。"""
+    import sqlite3
+    from core.differ import Diff
+
+    tree_spec = {
+        f"dir_{i}": {
+            f"sub_{j}": {f"f_{k}.bin": 100 + k for k in range(5)}
+            for j in range(4)
+        }
+        for i in range(6)
+    }
+    root = make_tree(tree_spec)
+    db1 = str(tmp_path / "snap1.db")
+    scan_to_snapshot(root, db1, workers=8)
+
+    conn = sqlite3.connect(db1)
+    try:
+        inverted = conn.execute(
+            "SELECT COUNT(*) FROM entries WHERE parent_id IS NOT NULL AND parent_id >= id"
+        ).fetchone()[0]
+        total_rows, max_id = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM entries"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert inverted == 0, "多线程扫描不应产出 parent_id >= id 的倒置行"
+    assert max_id == total_rows, "按目录精确领号不应留下未用空洞导致 MAX(id) 虚高"
+
+    # 在深层目录制造新增、删除、变大、变小，验证对比子树筛选完整生效
+    with open(os.path.join(root, "dir_0", "sub_0", "added.bin"), "wb") as fh:
+        fh.write(b"x" * 200)
+    os.remove(os.path.join(root, "dir_1", "sub_1", "f_0.bin"))
+    with open(os.path.join(root, "dir_2", "sub_2", "f_1.bin"), "wb") as fh:
+        fh.write(b"y" * 500)
+    with open(os.path.join(root, "dir_3", "sub_3", "f_2.bin"), "wb") as fh:
+        fh.write(b"z" * 10)
+
+    db2 = str(tmp_path / "snap2.db")
+    scan_to_snapshot(root, db2, workers=8)
+
+    with Diff(db1, db2) as diff:
+        diff.ensure_marks()
+        top = {n.name: n for n in diff.compare_children("")}
+        assert top["dir_0"].has_added is True
+        assert top["dir_1"].has_removed is True
+        assert top["dir_2"].has_grew is True
+        assert top["dir_3"].has_shrank is True
+        assert top["dir_4"].has_added is False
+        assert top["dir_4"].has_removed is False
+        assert top["dir_4"].has_grew is False
+        assert top["dir_4"].has_shrank is False

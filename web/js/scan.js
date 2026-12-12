@@ -3,13 +3,9 @@
 
 // ---- 扫描流程 ----
 
-async function newScan() {
-  const res = await state.api.choose_folder();
-  if (res && res.error) {
-    toast(res.error, true);
-    return;
-  }
-  if (!res || !res.path) return;
+async function startScanForPath(targetPath) {
+  const path = String(targetPath || "").trim();
+  if (!path) return;
   // 尽量用最新 is_admin / use_mft，避免启动后权限状态陈旧
   try {
     const s = await state.api.get_settings();
@@ -17,107 +13,27 @@ async function newScan() {
   } catch (_) {
     /* 仍用缓存 */
   }
-  showScanOverlay(res.path);
+  showScanOverlay(path);
   const mftOn = !!(state._settings && state._settings.use_mft);
   const isAdmin = !!(state._settings && state._settings.is_admin);
-  if (mftOn && isDriveRootPath(res.path) && !isAdmin) {
+  if (mftOn && isDriveRootPath(path) && !isAdmin) {
     toastWarn(t("scanMftFallbackNonAdmin"));
   }
-  const started = await state.api.start_scan(res.path);
-  if (started && started.pack_env_error) {
-    hideScanOverlay();
-    const choice = await showPackEnvDialog(started.pack_env_error);
-    if (choice === "slow") {
-      showScanOverlay(res.path);
-      const retry = await state.api.start_scan(res.path, false, true);
-      if (retry && retry.error) {
-        hideScanOverlay();
-        toast(retry.error, true);
-      }
-    } else if (choice === "restart") {
-      const res2 = await state.api.restart_app();
-      if (res2 && res2.error) toast(res2.error, true);
-    }
-    return;
-  }
-  if (started.error) {
+  const started = await state.api.start_scan(path);
+  if (started && started.error) {
     hideScanOverlay();
     toast(started.error, true);
   }
 }
 
-/**
- * 解包环境缺失时的选择框：立即重启，或改用不启动子进程的慢速扫描。
- *
- * 单独做而不复用通用确认框，是因为这里需要两个明确的动作按钮，
- * 而通用确认框只有「确定/取消」两个位置。
- *
- * @returns {Promise<"restart"|"slow"|"close">}
- */
-function showPackEnvDialog(detail) {
-  return new Promise((resolve) => {
-    const ov = document.createElement("div");
-    ov.className = "overlay";
-    // 压在通用确认框之上（后者为 125），避免被残留层遮住。
-    ov.style.zIndex = "130";
-
-    const card = document.createElement("div");
-    card.className = "confirm-card";
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-
-    const head = document.createElement("div");
-    head.className = "note-head";
-    const title = document.createElement("h2");
-    title.className = "note-title";
-    title.textContent = t("packEnvTitle");
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "btn-plain settings-close";
-    closeBtn.type = "button";
-    closeBtn.textContent = "✕";
-    closeBtn.setAttribute("aria-label", t("close"));
-    head.append(title, closeBtn);
-
-    const content = document.createElement("div");
-    content.className = "confirm-content";
-    const body = document.createElement("p");
-    body.className = "confirm-body";
-    body.textContent = t("packEnvMessage");
-    content.append(body);
-    if (detail) {
-      const err = document.createElement("p");
-      err.className = "error-detail";
-      err.textContent = "Error: " + detail;
-      content.append(err);
-    }
-
-    const foot = document.createElement("div");
-    foot.className = "note-foot confirm-foot";
-    const spacer = document.createElement("span");
-    spacer.className = "note-foot-spacer";
-    const slowBtn = document.createElement("button");
-    slowBtn.className = "btn-ghost";
-    slowBtn.type = "button";
-    slowBtn.textContent = t("packEnvSlow");
-    const restartBtn = document.createElement("button");
-    restartBtn.className = "btn-primary";
-    restartBtn.type = "button";
-    restartBtn.textContent = t("packEnvRestart");
-    foot.append(spacer, slowBtn, restartBtn);
-
-    card.append(head, content, foot);
-    ov.append(card);
-    document.body.append(ov);
-
-    const done = (value) => {
-      ov.remove();
-      resolve(value);
-    };
-    closeBtn.addEventListener("click", () => done("close"));
-    slowBtn.addEventListener("click", () => done("slow"));
-    restartBtn.addEventListener("click", () => done("restart"));
-    restartBtn.focus();
-  });
+async function newScan() {
+  const res = await state.api.choose_folder({ title: t("pathPickerScanTitle") });
+  if (res && res.error) {
+    toast(res.error, true);
+    return;
+  }
+  if (!res || !res.path) return;
+  await startScanForPath(res.path);
 }
 
 /** 扫描墙钟：仅 UI 用，非开发分段计时。 */
@@ -238,25 +154,73 @@ function isDriveRootPath(path) {
 
 /**
  * 扫描遮罩模式提示。
- * @param {false|"mft"|"fallback"} mode
- *   false 隐藏；mft 将读 MFT；fallback 非管理员回退常规扫描
+ * @param {false|"mft"|"non-mft"|"fallback"} mode
+ *   false 隐藏；mft 将读 MFT；non-mft / fallback 非 MFT 扫描（黄色提示）
  */
 function setScanModeHint(mode) {
   const el = $("#scanModeHint");
   if (!el) return;
   if (mode === "mft") {
+    el.classList.remove("is-warn");
     el.textContent = t("scanMftModeHint");
     el.classList.remove("hidden");
-  } else if (mode === "fallback") {
-    el.textContent = t("scanMftFallbackNonAdmin");
+  } else if (mode === "non-mft" || mode === "fallback") {
+    el.classList.add("is-warn");
+    el.textContent = t("scanNonMftHint");
     el.classList.remove("hidden");
   } else {
+    el.classList.remove("is-warn");
     el.textContent = "";
     el.classList.add("hidden");
   }
 }
 
-function showScanOverlay(root) {
+function formatScanDoneToast(payload) {
+  const p = payload || {};
+  const tm = p.timings;
+  const totalSec = tm && typeof tm === "object" && tm.total_s != null ? tm.total_s : p.elapsed_s;
+  const elapsedTxt = fmtElapsed(totalSec);
+  return elapsedTxt ? t("scanDoneWithTime", elapsedTxt) : t("scanDone");
+}
+
+let _schedCountdownTimer = null;
+let _schedCountdownToastEl = null;
+
+function clearScheduleCountdownToast() {
+  if (_schedCountdownTimer) {
+    clearInterval(_schedCountdownTimer);
+    _schedCountdownTimer = null;
+  }
+  if (_schedCountdownToastEl) {
+    if (typeof _dismissToast === "function") _dismissToast(_schedCountdownToastEl);
+    _schedCountdownToastEl = null;
+  }
+}
+
+function startScheduleCountdownToast(payloadOrSeconds) {
+  clearScheduleCountdownToast();
+  const isObj = payloadOrSeconds && typeof payloadOrSeconds === "object";
+  let rem = Math.max(1, Math.round(Number(isObj ? payloadOrSeconds.seconds : payloadOrSeconds) || 10));
+  const root = isObj ? String(payloadOrSeconds.root || payloadOrSeconds.path || "").trim() : "";
+  const fmtMsg = (sec) => (root ? t("schedCountdownToastWithPath", sec, root) : t("schedCountdownToast", sec));
+  const el = toast(fmtMsg(rem), "warn", {
+    noHoverPause: true,
+    durationMs: rem * 1000 + 300,
+  });
+  _schedCountdownToastEl = el;
+  _schedCountdownTimer = setInterval(() => {
+    rem -= 1;
+    if (rem <= 0 || !el || !el.isConnected) {
+      clearScheduleCountdownToast();
+      return;
+    }
+    const textEl = el.querySelector(".toast-text");
+    if (textEl) textEl.textContent = fmtMsg(rem);
+  }, 1000);
+}
+
+function showScanOverlay(root, opts) {
+  clearScheduleCountdownToast();
   if (_scanProg.pathTimer) {
     clearTimeout(_scanProg.pathTimer);
   }
@@ -272,14 +236,23 @@ function showScanOverlay(root) {
     pathTimer: 0,
   };
   _scanPathLastMs = 0;
+  const titleEl = $("#scanOverlay .scan-title");
+  if (titleEl) {
+    titleEl.textContent =
+      opts && opts.scheduled ? t("scanTitleScheduled") : t("scanning");
+  }
   $("#scanFiles").textContent = t("scannedFiles", 0);
   $("#scanElapsed").textContent = t("scanElapsedInit");
-  // 根盘符 + 设置开了 MFT：常驻说明；非管理员时明确写回退（勾选可保留）
-  const mftOn = !!(state._settings && state._settings.use_mft);
-  const isRoot = isDriveRootPath(root);
-  const isAdmin = !!(state._settings && state._settings.is_admin);
-  if (mftOn && isRoot) {
-    setScanModeHint(isAdmin ? "mft" : "fallback");
+  // 仅当「开启 MFT + 盘符根 + 管理员」时先显示 MFT 提示，其余一律给黄色「非MFT扫描」提示
+  if (opts && opts.scanMode === "walk") {
+    setScanModeHint("non-mft");
+  } else if (opts && opts.scanMode === "mft") {
+    setScanModeHint("mft");
+  } else if (root) {
+    const mftOn = !!(state._settings && state._settings.use_mft);
+    const isRoot = isDriveRootPath(root);
+    const isAdmin = !!(state._settings && state._settings.is_admin);
+    setScanModeHint(mftOn && isRoot && isAdmin ? "mft" : "non-mft");
   } else {
     setScanModeHint(false);
   }
@@ -315,18 +288,110 @@ function onPyEvent(event, payload) {
     case "update-available":
       markUpdateAvailable();
       break;
+    case "confirm-close-window":
+      if (typeof openCloseChoiceDialog === "function") openCloseChoiceDialog();
+      break;
+    case "close-exit-busy":
+      toastWarn(t("closeExitBusyWarn"));
+      break;
+    case "state-snapshot": {
+      const active = payload && payload.active_task;
+      if (active && active.kind === "scan") {
+        const prog = active.progress || {};
+        const ov = $("#scanOverlay");
+        if (ov && ov.classList.contains("hidden")) {
+          showScanOverlay(
+            prog.root || prog.current || "",
+            { scheduled: active.source === "schedule", scanMode: prog.scan_mode || "" }
+          );
+        }
+        if (prog.scan_mode === "walk") setScanModeHint("non-mft");
+        else if (prog.scan_mode === "mft") setScanModeHint("mft");
+        if (active.progress) {
+          queueScanProgress(prog.files, prog.current);
+        }
+      }
+      if (payload && payload.pending_ask && typeof onMigrateDirAsk === "function") {
+        onMigrateDirAsk(payload.pending_ask);
+      }
+      if (payload && "active_compare" in payload) {
+        state._initialActiveCompare = payload.active_compare || null;
+      }
+      if (typeof onDeleteBatchTaskEvent === "function") {
+        onDeleteBatchTaskEvent("state-snapshot", payload);
+      }
+      break;
+    }
+    case "task-failed":
+    case "task-cancelled":
+    case "backend-shutdown":
+      if (typeof onDeleteBatchTaskEvent === "function") {
+        onDeleteBatchTaskEvent(event, payload);
+      }
+      break;
+    case "task-started":
+      if (payload && payload.kind === "scan") {
+        const ov = $("#scanOverlay");
+        if (ov && ov.classList.contains("hidden")) {
+          showScanOverlay("", { scheduled: payload.source === "schedule" });
+        } else if (payload.source === "schedule") {
+          const titleEl = $("#scanOverlay .scan-title");
+          if (titleEl) titleEl.textContent = t("scanTitleScheduled");
+        }
+      }
+      break;
+    case "schedule-countdown":
+      startScheduleCountdownToast(payload);
+      break;
+    case "compare-changed":
+      if (payload && payload.old_path && payload.new_path) {
+        state._initialActiveCompare = payload;
+      }
+      if (payload && payload.source && payload.source !== "gui") {
+        const riskDlg = $("#safetyRiskDialog");
+        const syncDlg = $("#compareSyncDialog");
+        if ((riskDlg && riskDlg.open) || (syncDlg && syncDlg.open)) {
+          break;
+        }
+        if (typeof syncCompareFromBackend === "function") {
+          syncCompareFromBackend(payload, { toastText: t("compareUpdatedByCli") });
+        } else if (payload.old_path && payload.new_path) {
+          toast(t("compareUpdatedByCli"));
+          if (typeof clearPendingList === "function") clearPendingList();
+          state.oldPath = payload.old_path;
+          state.newPath = payload.new_path;
+          if (typeof updatePickers === "function") updatePickers();
+          if (typeof renderSnapshotList === "function") renderSnapshotList();
+          if (typeof doCompare === "function") doCompare();
+        }
+      }
+      break;
+    case "compare-closed":
+      state._initialActiveCompare = null;
+      break;
+    case "paths-deleted":
+      if (
+        payload &&
+        Array.isArray(payload.rel_paths) &&
+        typeof markSessionDeletedBatch === "function"
+      ) {
+        markSessionDeletedBatch(payload.root, payload.rel_paths, !!payload.permanent);
+      }
+      break;
     case "scan-progress":
-      // 只入队；DOM 在 rAF 合并刷新，避免 evaluate_js 风暴卡 UI
+      clearScheduleCountdownToast();
+      if (payload && payload.scan_mode === "walk") setScanModeHint("non-mft");
+      else if (payload && payload.scan_mode === "mft") setScanModeHint("mft");
+      // 只入队；DOM 在 rAF 合并刷新，避免频繁排版卡 UI
       queueScanProgress(payload.files, payload.current);
       break;
     case "scan-done":
+      clearScheduleCountdownToast();
       flushScanProgress(true);
       hideScanOverlay();
       {
-        const elapsedTxt = fmtElapsed(payload && payload.elapsed_s);
-        if (payload.warning) toastWarn(payload.warning);
-        else if (elapsedTxt) toast(t("scanDoneWithTime", elapsedTxt));
-        else toast(t("scanDone"));
+        if (payload && payload.warning) toastWarn(payload.warning);
+        toast(formatScanDoneToast(payload));
       }
       loadSnapshots().then(() => {
         const path = payload.snapshot && payload.snapshot.path;
@@ -337,10 +402,12 @@ function onPyEvent(event, payload) {
       });
       break;
     case "scan-cancelled":
+      clearScheduleCountdownToast();
       hideScanOverlay();
       toast(t("scanCancelled"));
       break;
     case "scan-error":
+      clearScheduleCountdownToast();
       hideScanOverlay();
       toast(t("scanError", payload.message), true);
       break;
@@ -369,29 +436,46 @@ function onPyEvent(event, payload) {
     case "delete-progress":
       if (typeof onDeleteProgress === "function") onDeleteProgress(payload);
       break;
+    case "delete-done":
+      if (typeof onDeleteBatchDone === "function") onDeleteBatchDone(payload);
+      break;
     case "link-backup-progress":
       if (typeof onLinkBackupProgress === "function") onLinkBackupProgress(payload);
+      break;
+    case "link-backup-done":
+      if (typeof onLinkBackupDone === "function") onLinkBackupDone(payload);
       break;
     case "migrate-dir-restore-done":
       if (typeof onRestoreDirDone === "function") onRestoreDirDone(payload);
       break;
-    // 反查跑完：后端已写好历史，刷新历史列表让新记录出现（结果由弹窗自己拉）
+    // 反查跑完：后端已写好历史，刷新历史列表并兜底刷新反查结果
     case "link-find-done":
       if (typeof refreshMigrationHistory === "function") refreshMigrationHistory();
+      if (typeof pollLinkFindOnce === "function" && typeof _linkFind === "object" && _linkFind && _linkFind.running) {
+        pollLinkFindOnce();
+      }
       break;
     case "settings-applied":
+      if (payload && typeof payload === "object" && typeof state === "object" && state) {
+        const synced = {};
+        if (payload.path_picker_mode) synced.path_picker_mode = payload.path_picker_mode;
+        for (const k of ["cli_auto_approve_danger", "ai_gui_allow_danger", "safety_risk_prompt"]) {
+          if (typeof payload[k] === "boolean") synced[k] = payload[k];
+        }
+        if (Object.keys(synced).length > 0) {
+          state._settings = Object.assign(state._settings || {}, synced);
+        }
+      }
       // Promise 等待方在 applySettingsAndClose 里处理
       break;
     case "search-preheat":
       // 打开搜索框时内存索引预热进度（started / ready / failed）
       if (typeof onSearchPreheatEvent === "function") onSearchPreheatEvent(payload);
       break;
-    case "ai-chunk":
-    case "ai-done":
-    case "ai-error":
-    case "ai-tool-propose":
-      if (typeof onAiPyEvent === "function") onAiPyEvent(event, payload);
-      break;
   }
 }
-window.__onPyEvent = onPyEvent;
+if (window.wsmcEvents && typeof window.wsmcEvents.on === "function") {
+  window.wsmcEvents.on(onPyEvent);
+} else {
+  window.__onPyEvent = onPyEvent;
+}

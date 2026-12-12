@@ -13,6 +13,7 @@ import threading
 
 from core import applog, i18n, store
 from core.compress import sweep_stale_temp_dbs
+from core.snapshots_store import sweep_stale_staging_files
 
 # 下面这些名字的实现已拆到 paths / winmsgs / wingeometry / webview2 / logsync / singleinstance，这里再导入一遍，旧的引用路径继续可用。
 from .paths import (
@@ -85,27 +86,25 @@ from .singleinstance import (
 
 # 本次运行内是否已发现可升级的新版本；为真时窗口标题栏追加提示。
 _update_available = False
+# 双进程模式下后端的实际管理员状态（由启动探活或 settings.get 同步；为 None 时回落当前进程权限）。
+_backend_is_admin: bool | None = None
 
 
 def _is_admin() -> bool:
-    """当前进程是否以管理员权限运行（仅 Windows 有意义；其它平台视为 True，不提示）。"""
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes
+    """当前进程是否以管理员权限运行（委托 ``core.win_env.is_admin``）。"""
+    from core.win_env import is_admin
 
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:  # noqa: BLE001
-        return False
+    return is_admin(default_non_win=True)
 
 
 def _window_title() -> str:
     """窗口标题：程序名后面用括号跟当前权限状态（状态文案随界面语言）。
 
     非管理员时在括号里同时给出提权建议，方便一眼看见；运行中发现新版本时
-    也在括号里再添一句。
+    也在括号里再添一句。双进程模式下以实际承担扫盘的后端权限为准。
     """
-    if _is_admin():
+    is_admin = _backend_is_admin if _backend_is_admin is not None else _is_admin()
+    if is_admin:
         mode = i18n.t("管理员模式", "Administrator mode")
     else:
         mode = i18n.t(
@@ -122,26 +121,8 @@ def _window_title() -> str:
 
 
 def _detect_lang() -> str:
-    """按操作系统语言判定界面语言：中文系统返回 ``"zh"``，其余一律 ``"en"``。
-
-    Windows 读用户界面语言（``GetUserDefaultUILanguage``，主语言号 0x04 为中文）；
-    其它平台退回 ``locale``。任何异常都保守回落英文。
-    """
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-            return "zh" if (langid & 0x3FF) == 0x04 else "en"
-        except Exception:  # noqa: BLE001
-            return "en"
-    try:
-        import locale
-
-        loc = (locale.getdefaultlocale()[0] or "").lower()
-        return "zh" if loc.startswith("zh") else "en"
-    except Exception:  # noqa: BLE001
-        return "en"
+    """按操作系统语言判定界面语言（委托 ``core.i18n.detect_system_lang``）。"""
+    return i18n.detect_system_lang()
 
 
 def _wants_devtools(argv: list[str] | None = None) -> bool:
@@ -161,41 +142,8 @@ def _wants_devtools(argv: list[str] | None = None) -> bool:
 
 
 def _prepare_devtools_without_http_spam() -> None:
-    """开 DevTools 时避免 pywebview/Bottle 把本地静态资源访问打到 Python 控制台。
-
-    pywebview 在 ``debug=True`` 时会：
-    - 启用 WebView2 DevTools（需要）
-    - 把 Bottle 的 ``quiet`` 关掉 → 刷 ``GET /js/...`` 访问日志（不需要）
-    - 把 pywebview logger 提到 DEBUG（不需要）
-
-    前端业务日志应只出现在浏览器控制台；此处只静音本地 HTTP 服务噪音。
-    """
-    # 阻止 start(debug=True) 把 pywebview logger 提到 DEBUG
-    os.environ.setdefault("PYWEBVIEW_LOG", "WARNING")
-
-    try:
-        from wsgiref.simple_server import WSGIRequestHandler
-
-        def _silent_log_message(self, format, *args):  # noqa: A002, ANN001, ARG001
-            return None
-
-        WSGIRequestHandler.log_message = _silent_log_message  # type: ignore[method-assign]
-    except Exception:  # noqa: BLE001
-        pass
-
-    try:
-        import bottle
-
-        _orig_run = bottle.run
-
-        def _run_quiet(*args, **kwargs):  # noqa: ANN002, ANN003
-            # 强制 quiet：不打印 Bottle 启动横幅与访问日志
-            kwargs["quiet"] = True
-            return _orig_run(*args, **kwargs)
-
-        bottle.run = _run_quiet  # type: ignore[assignment]
-    except Exception:  # noqa: BLE001
-        pass
+    """开启 DevTools 时的兼容钩子（原生窗口外壳自带静默本地 HTTP，无需额外环境变量）。"""
+    return
 
 
 # ---- 单实例（Windows 命名互斥量） ---------------------------------------
@@ -204,7 +152,7 @@ def _prepare_devtools_without_http_spam() -> None:
 
 
 def _start_temp_sweep() -> None:
-    """后台清扫上次异常退出遗留的临时解压快照（``wsmc_*.db``）。"""
+    """后台清扫上次异常退出遗留的临时解压快照与过期扫描暂存文件。"""
 
     def _run() -> None:
         try:
@@ -213,5 +161,11 @@ def _start_temp_sweep() -> None:
                 applog.info(f"startup temp sweep removed {removed} stale db(s)")
         except Exception as exc:  # noqa: BLE001 - 清扫失败不影响启动
             applog.warn(f"startup temp sweep failed: {exc}")
+        try:
+            staged = sweep_stale_staging_files()
+            if staged:
+                applog.info(f"startup staging sweep removed {staged} stale file(s)")
+        except Exception as exc:  # noqa: BLE001 - 清扫失败不影响启动
+            applog.warn(f"startup staging sweep failed: {exc}")
 
     threading.Thread(target=_run, daemon=True, name="temp-sweep").start()

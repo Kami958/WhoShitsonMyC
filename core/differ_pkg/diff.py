@@ -43,17 +43,6 @@ class Diff(DiffPreheatMixin, DiffSearchMixin, DiffNodeMixin, DiffLinkMixin):
         记得用 ``with`` 或手动 :meth:`close` 释放数据库连接。
         """
 
-        """一次对比会话：持有两份快照的只读连接，按需逐层对比。
-
-        用法::
-
-            with Diff(old_db, new_db) as diff:
-                top = diff.compare_children("")        # 顶层
-                sub = diff.compare_children("Users")   # 展开某目录时再取
-
-        记得用 ``with`` 或手动 :meth:`close` 释放数据库连接。
-        """
-
         def __init__(
             self, old_db: str, new_db: str, size_source: str | None = None
         ) -> None:
@@ -110,6 +99,10 @@ class Diff(DiffPreheatMixin, DiffSearchMixin, DiffNodeMixin, DiffLinkMixin):
 
             self._old = open_readonly(old_db)
             self._new = open_readonly(new_db)
+            self._is_browse = (
+                os.path.normcase(os.path.abspath(old_db))
+                == os.path.normcase(os.path.abspath(new_db))
+            )
             # 目录路径 → (旧侧 id, 新侧 id)；None 表示该侧没有此目录。
             # 根目录两侧都是 parent_id IS NULL 的那一行。
             self._dir_ids: dict[str, tuple[int | None, int | None]] = {
@@ -139,7 +132,7 @@ class Diff(DiffPreheatMixin, DiffSearchMixin, DiffNodeMixin, DiffLinkMixin):
             # 最近一次搜索是否撞到单侧候选上限；供界面提示结果可能不完整
             self.search_truncated = False
             self._search_sorted: dict[
-                tuple[str, bool, bool, str], list[_SearchEntry]
+                tuple[str, bool, bool, bool, str], list[_SearchEntry]
             ] = {}
             # 搜索取消：置位后批处理循环尽快退出；interrupt() 打断执行中的 SQL
             self._cancel_evt = threading.Event()

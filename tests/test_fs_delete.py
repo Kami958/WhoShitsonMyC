@@ -511,38 +511,48 @@ def test_extended_path_prefixes_local_and_unc():
 @pytest.mark.skipif(os.name != "nt", reason="长路径仅 Windows")
 def test_delete_permanent_long_path_tree(tmp_path):
     """超过 260 字符的深层目录用普通路径调用，整棵树都能删掉。"""
-    ext_root = _make_long_dir(str(tmp_path / "deep"))
-    leaf = os.path.join(ext_root, "leaf.txt")
-    with open(leaf, "w", encoding="utf-8") as fh:
-        fh.write("x")
-    plain_root = _strip_extended(ext_root)
-    assert len(plain_root) > 260
+    deep_base = str(tmp_path / "deep")
+    try:
+        ext_root = _make_long_dir(deep_base)
+        leaf = os.path.join(ext_root, "leaf.txt")
+        with open(leaf, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        plain_root = _strip_extended(ext_root)
+        assert len(plain_root) > 260
 
-    fs_delete.delete_permanent(plain_root)
+        fs_delete.delete_permanent(plain_root)
 
-    assert not os.path.lexists(ext_root)
-    assert not os.path.lexists(plain_root)
+        assert not os.path.lexists(ext_root)
+        assert not os.path.lexists(plain_root)
+    finally:
+        if os.path.lexists(deep_base):
+            fs_delete.delete_permanent(deep_base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="长路径仅 Windows")
 def test_delete_permanent_long_path_link_root_keeps_target(tmp_path):
     """超长路径上的目录链接作为根节点时只删链接，目标内容保留。"""
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "keep.txt").write_text("safe", encoding="utf-8")
-    ext_root = _make_long_dir(str(tmp_path / "deep"))
-    ext_link = os.path.join(ext_root, "link")
+    deep_base = str(tmp_path / "deep")
     try:
-        os.symlink(str(target), ext_link, target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"无法创建目录符号链接：{exc}")
-    plain_link = _strip_extended(ext_link)
-    assert len(plain_link) > 260
+        target = tmp_path / "target"
+        target.mkdir()
+        (target / "keep.txt").write_text("safe", encoding="utf-8")
+        ext_root = _make_long_dir(deep_base)
+        ext_link = os.path.join(ext_root, "link")
+        try:
+            os.symlink(str(target), ext_link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"无法创建目录符号链接：{exc}")
+        plain_link = _strip_extended(ext_link)
+        assert len(plain_link) > 260
 
-    fs_delete.delete_permanent(plain_link)
+        fs_delete.delete_permanent(plain_link)
 
-    assert not os.path.lexists(ext_link)
-    assert (target / "keep.txt").read_text(encoding="utf-8") == "safe"
+        assert not os.path.lexists(ext_link)
+        assert (target / "keep.txt").read_text(encoding="utf-8") == "safe"
+    finally:
+        if os.path.lexists(deep_base):
+            fs_delete.delete_permanent(deep_base)
 
 
 def test_recycle_volume_nuke_reads_registry(monkeypatch):
@@ -564,9 +574,7 @@ def test_recycle_volume_nuke_reads_registry(monkeypatch):
     class FakeKernel32:
         GetVolumeNameForVolumeMountPointW = _VolumeFn()
 
-    monkeypatch.setattr(
-        ctypes, "windll", types.SimpleNamespace(kernel32=FakeKernel32()), raising=False
-    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: FakeKernel32())
 
     def missing_key(*_args, **_kwargs):
         raise FileNotFoundError
@@ -595,14 +603,18 @@ def test_recycle_shell_flags_include_nuke_warning(monkeypatch):
 
     flags: list[int] = []
 
-    class FakeShell32:
-        def SHFileOperationW(self, op):
+    class _ShOpFn:
+        argtypes = None
+        restype = None
+
+        def __call__(self, op):
             flags.append(int(op._obj.fFlags))
             return 0
 
-    monkeypatch.setattr(
-        ctypes, "windll", types.SimpleNamespace(shell32=FakeShell32()), raising=False
-    )
+    class FakeShell32:
+        SHFileOperationW = _ShOpFn()
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: FakeShell32())
     fs_delete._shfile_delete(r"C:\tmp\x", allow_undo=True)
     assert flags and (flags[0] & 0x4000)
 
@@ -730,3 +742,105 @@ def test_blacklist_follows_real_path(tmp_path: Path):
         )
     assert ei.value.message == "blacklist"
     assert inner.exists()
+
+
+def test_recycle_error_code_messages_both_languages():
+    """recycle:<SHFileOperation错误码> 细化给出权限/超长/占用/不存在/取消等具体原因与中英文文案。"""
+    from app import winmsgs
+    from core import i18n
+
+    cases = [
+        ("recycle:120", "权限被拒绝", "120", "access denied"),
+        ("recycle:121", "路径过长", "260", "path too long"),
+        ("recycle:32", "正被占用", "32", "file in use"),
+        ("recycle:2", "已不存在", "2", "no longer exists"),
+        ("recycle:117", "已取消", "没有执行彻底删除", "cancelled"),
+        ("recycle:999", "错误码 999", "没有执行彻底删除", "code 999"),
+    ]
+    prev_lang = i18n.get_lang()
+    try:
+        for code, zh_a, zh_b, en_a in cases:
+            i18n.set_lang("zh")
+            zh = winmsgs._delete_error_message(code)  # noqa: SLF001
+            assert zh_a in zh and zh_b in zh
+            assert "没有执行彻底删除" in zh
+
+            i18n.set_lang("en")
+            en = winmsgs._delete_error_message(code)  # noqa: SLF001
+            assert en_a in en.lower()
+            assert "permanently deleted" in en.lower()
+    finally:
+        i18n.set_lang(prev_lang)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 系统盘预置路径规则")
+def test_default_delete_blacklist_rules_and_boundaries():
+    """预置默认白名单精准拦住系统核心/升级目录与容器根，同时放行合法软件残留与用户缓存。"""
+    rules = fs_delete.default_delete_blacklist(
+        environ={
+            "SystemDrive": "C:",
+            "SystemRoot": r"C:\Windows",
+            "ProgramFiles": r"C:\Program Files",
+            "ProgramFiles(x86)": r"C:\Program Files (x86)",
+            "ProgramData": r"C:\ProgramData",
+            "USERPROFILE": r"C:\Users\tester",
+        }
+    )
+    assert len(rules) == 12
+
+    blocked = [
+        r"C:\Windows",
+        r"C:\Windows\System32\drivers\etc",
+        r"C:\Windows.old",
+        r"C:\Windows.old\Windows",
+        r"C:\Recovery\WindowsRE",
+        r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad",
+        r"C:\$WINDOWS.~BT\Sources",
+        r"C:\$Windows.~WS",
+        r"C:\$WinREAgent",
+        r"C:\$SysReset",
+        r"C:\$Recycle.Bin",
+        r"D:\$Recycle.Bin\S-1-5-21",
+        r"C:\System Volume Information",
+        r"D:\System Volume Information\SPP",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+        r"C:\Users",
+        r"C:\Users\tester",
+        r"C:\Users\tester\AppData",
+    ]
+    for p in blocked:
+        assert fs_delete.path_matches_blacklist(p, rules) is True, f"应被预置白名单拦截: {p}"
+
+    allowed = [
+        r"C:\Program Files\LeftoverUninstalledApp",
+        r"C:\Program Files (x86)\OldVendorDir",
+        r"C:\ProgramData\SomeAppCache",
+        r"C:\Users\tester\AppData\Local\Temp\junk",
+        r"C:\Users\tester\Downloads\installer.exe",
+        r"D:\Projects\$build_cache",
+    ]
+    for p in allowed:
+        assert fs_delete.path_matches_blacklist(p, rules) is False, f"不应误拦正常清理路径: {p}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 系统盘预置路径规则")
+def test_default_delete_blacklist_handles_non_c_drive_and_relative_env():
+    """非 C 盘系统与无盘符相对环境变量时仍应规范补全盘符而非解析到当前工作目录。"""
+    rules = fs_delete.default_delete_blacklist(
+        environ={
+            "SystemDrive": "D:",
+            "SystemRoot": r"\Windows",
+            "ProgramFiles": r"\Program Files",
+            "ProgramFiles(x86)": r"\Program Files (x86)",
+            "ProgramData": r"\ProgramData",
+        }
+    )
+    assert {"path": r"D:\Windows", "mode": "prefix"} in rules
+    assert {"path": r"D:\Program Files\WindowsApps", "mode": "prefix"} in rules
+    assert {"path": r"D:\Program Files", "mode": "exact"} in rules
+    assert {"path": r"D:\ProgramData", "mode": "exact"} in rules
+    assert fs_delete.path_matches_blacklist(r"D:\Windows\System32", rules) is True
+
+

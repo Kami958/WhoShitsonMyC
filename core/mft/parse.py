@@ -422,7 +422,8 @@ def parse_record(
                     # 压缩流：标志位 0x0001 且首段，扩展头才有压缩后大小。
                     # 仅凭压缩单元非零不够：稀疏文件也带压缩单元。
                     if _u32(mv, off + 0x0C) & _NONRES_FLAG_COMPRESSED and vcn == 0:
-                        # 标准非驻留头 0x40 字节，压缩时延长到 0x48                        if alen >= 0x48 and off + 0x48 <= n:
+                        # 标准非驻留头 0x40 字节，压缩时延长到 0x48
+                        if alen >= 0x48 and off + 0x48 <= n:
                             c = _i64(mv, off + 0x40)
                             if c >= 0:
                                 main_compressed = c

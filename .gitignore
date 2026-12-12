@@ -61,3 +61,8 @@ preview/
 /AGENTS.md
 /.workbuddy/
 /.zcode/
+
+# npm CLI 打包期同步的技能临时副本与技能评测临时工作区
+packages/cli/skills/
+skills/*-workspace/
+whoshitsonmyc-workspace/

@@ -81,6 +81,7 @@ def test_startup_enters_window_when_storage_unavailable(monkeypatch):
     monkeypatch.setattr(entry, "webview", fake_webview)
     monkeypatch.setattr(entry, "_wire_bundled_webview2", lambda: True)
     monkeypatch.setattr(entry, "_acquire_single_instance", lambda: True)
+    monkeypatch.setattr(entry, "sweep_stale_webview_storage", lambda *a, **k: 0, raising=False)
     monkeypatch.setattr(store, "get_temp_cleanup", lambda: False)
     monkeypatch.setattr(
         store,
@@ -100,10 +101,12 @@ def test_startup_enters_window_when_storage_unavailable(monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="当前账户解析依赖 Windows 接口")
-def test_open_current_user_returns_real_known_folder():
-    """真实执行 Windows 已知文件夹解析，不能只靠替身对象。"""
+def test_open_current_user_returns_real_known_folder(monkeypatch):
+    """真实执行 Windows 已知文件夹解析（只读验证），不能只靠替身对象。"""
     from core import user_dirs
 
+    monkeypatch.delenv("WSMC_LOCAL_APPDATA", raising=False)
+    monkeypatch.delenv("WSMC_HOME_DIR", raising=False)
     user = user_dirs.open_current_user()
 
     assert os.path.isabs(user.local_app_data)

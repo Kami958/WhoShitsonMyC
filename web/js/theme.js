@@ -58,7 +58,7 @@ function resolveThemeValue(theme) {
  * ``theme`` 可为 light/dark/auto；auto 由 resolveThemeValue 解析。
  * 权威来源是 settings.yaml；启动时由 reconcileLang 调用。
  */
-function applyThemeValue(theme) {
+function applyThemeValue(theme, opts) {
   const html = document.documentElement;
   const v = resolveThemeValue(theme);
   html.dataset.theme = v;
@@ -69,7 +69,9 @@ function applyThemeValue(theme) {
     document.body.style.backgroundColor = "";
     document.body.style.color = "";
   }
-  try { localStorage.setItem("theme", v); } catch (e) {}
+  if (!opts || !opts.skipCache) {
+    try { localStorage.setItem("theme", v); } catch (e) {}
+  }
 }
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 
 from core import applog, i18n, store
@@ -61,9 +62,95 @@ class SettingsMixin:
                 "mft_platform_ok": os.name == "nt",
                 # 与 i18n 运行时保持一致（store.lang 为权威来源之一）
                 "lang": store.get_lang() or i18n.get_lang(),
+                "exe_path": os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else "",
             }
         )
         return d
+
+    def dismiss_v2_welcome(self) -> dict:
+        """确认已读 1.2.5 新版 UI 升级提示，写入当前版本避免下次启动重复弹窗。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("settings.dismiss_v2_welcome", {}, source="gui")
+            if isinstance(res, dict) and not res.get("ok") and isinstance(res.get("error"), dict):
+                err = res["error"]
+                return {
+                    "ok": False,
+                    "error": str(err.get("message") or err.get("code") or "Request failed"),
+                    "code": str(err.get("code") or ""),
+                }
+            return dict(res.get("data") or {"ok": bool(res.get("ok"))})
+        try:
+            return store.dismiss_v2_welcome(rollback_on_oserror=False)
+        except OSError:
+            applog.warn("dismiss_v2_welcome not saved | reason=storage_unavailable")
+            return {
+                "ok": True,
+                "last_app_version": store.get_last_app_version(),
+                "ui_v2_welcome_seen": store.get_ui_v2_welcome_seen(),
+                "should_show_v2_welcome": store.should_show_v2_welcome(),
+            }
+
+    def dismiss_ui_feedback(self) -> dict:
+        """标记一次性 UI 偏好反馈已完成/关闭（新版与旧版界面共享）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("settings.dismiss_ui_feedback", {}, source="gui")
+            if isinstance(res, dict) and not res.get("ok") and isinstance(res.get("error"), dict):
+                err = res["error"]
+                return {
+                    "ok": False,
+                    "error": str(err.get("message") or err.get("code") or "Request failed"),
+                    "code": str(err.get("code") or ""),
+                }
+            return dict(res.get("data") or {"ok": bool(res.get("ok"))})
+        try:
+            return store.set_ui_feedback_v1_done(True, rollback_on_oserror=False)
+        except OSError:
+            applog.warn("dismiss_ui_feedback not saved | reason=storage_unavailable")
+            return {
+                "ok": True,
+                "ui_feedback_v1_done": store.get_ui_feedback_v1_done(),
+            }
+
+    def submit_feedback(self, payload: dict | None = None) -> dict:
+        """提交一次性 UI 偏好反馈或独立反馈页签内容至官方服务器。"""
+        body = dict(payload or {})
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch("feedback.submit", body, source="gui")
+            if isinstance(res, dict) and not res.get("ok") and isinstance(res.get("error"), dict):
+                err = res["error"]
+                return {
+                    "ok": False,
+                    "error": str(err.get("message") or err.get("code") or "Request failed"),
+                    "code": str(err.get("code") or ""),
+                }
+            return dict(res.get("data") or {"ok": bool(res.get("ok"))})
+        from core import feedback
+
+        return feedback.submit_feedback(body)
+
+    def ack_safety_risk(self, accepted: bool = False, dont_remind: bool = False) -> dict:
+        """响应桌面界面数据安全风险确认弹窗（内嵌后端或直连回退用）。"""
+        backend = getattr(self, "_backend", None)
+        if backend is not None and hasattr(backend, "scheduler"):
+            res = backend.scheduler.dispatch(
+                "safety.ack",
+                {"accepted": bool(accepted), "dont_remind": bool(dont_remind)},
+                source="gui",
+            )
+            return dict(res.get("data") or {"ok": bool(res.get("ok"))})
+        if accepted and dont_remind:
+            try:
+                store.set_safety_risk_prompt(False)
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "accepted": bool(accepted),
+            "safety_risk_prompt": bool(store.get_safety_risk_prompt()),
+        }
 
     def set_language(self, lang: str) -> dict:
         """由前端在启动/手动切换时调用；同步 i18n 与 store（可写 YAML）。
@@ -72,7 +159,7 @@ class SettingsMixin:
         不让界面在无提示的情况下切不动语言。
         """
         try:
-            code = store.set_lang(lang)
+            code = store.set_lang(lang, rollback_on_oserror=False)
         except OSError:
             applog.warn("language setting not saved | reason=storage_unavailable")
             code = store.get_lang()
@@ -118,6 +205,9 @@ class SettingsMixin:
 
         语言回到冷启动默认（系统语言判定），主题 light，线程/压缩/MFT/目录回内置。
         """
+        close_diff = getattr(self, "_close_diff_locked", None)
+        if callable(close_diff):
+            close_diff()
         # 与无 yaml 冷启动一致：中文系统 → zh，否则 en
         default_lang = _detect_lang()
         if store.get_snapshot_dir_configured():
@@ -163,17 +253,16 @@ class SettingsMixin:
             }
         i18n.set_lang(store.get_lang())
         try:
+            self.set_runtime_theme_pref(store.get_theme())
             self._titlebar.set_theme(store.resolve_theme(store.get_theme()))
         except Exception:  # noqa: BLE001
             pass
-        # 可选模块各自 reset（如 AI：清运行中请求、删旧 ai.json）
-        for _name, inst in list(self._modules.items()):
-            reset_fn = getattr(inst, "reset", None)
-            if callable(reset_fn):
-                try:
-                    reset_fn()
-                except Exception as exc:  # noqa: BLE001
-                    applog.exception(f"module {_name} reset failed", exc)
+        sync_tb = getattr(self, "_sync_custom_titlebar_mode", None)
+        if callable(sync_tb):
+            try:
+                sync_tb(store.get_ui_custom_titlebar())
+            except Exception:  # noqa: BLE001
+                pass
         self._refresh_window_title()
         # 恢复默认后 yaml 已删：显式标志清空，可再吃环境变量
         _sync_log_sanitize_to_applog()
@@ -218,6 +307,10 @@ class SettingsMixin:
             self._emit("migrate-progress", dict(info or {}))
 
         before = store.settings_dict()
+        if "snapshot_dir" in payload:
+            close_diff = getattr(self, "_close_diff_locked", None)
+            if callable(close_diff):
+                close_diff()
         try:
             d = store.apply_settings(payload, progress=on_progress)
         except store.SnapshotDirUnavailable as exc:
@@ -328,6 +421,13 @@ class SettingsMixin:
                 },
             )
         self._emit("settings-applied", out)
+        # 同步窗口自绘/原生标题栏模式（新版 UI 且开启自绘时启用，切回旧版自动恢复原生）
+        sync_tb = getattr(self, "_sync_custom_titlebar_mode", None)
+        if callable(sync_tb):
+            try:
+                sync_tb(store.get_ui_custom_titlebar())
+            except Exception:  # noqa: BLE001
+                pass
         # 开发者工具：保存时只要勾着就在现窗口打开，不必等下次启动。
         # 不比较改动前后，避免“已经勾着再保存没反应”让人以为开关坏了。
         if bool(d.get("dev_tools")):
@@ -417,6 +517,9 @@ class SettingsMixin:
         path = (picked or {}).get("path") or ""
         if not path:
             return {"cancelled": True}
+        close_diff = getattr(self, "_close_diff_locked", None)
+        if callable(close_diff):
+            close_diff()
         try:
             info = store.switch_data_root(path)
         except store.DataDirUnavailable as exc:
@@ -427,9 +530,16 @@ class SettingsMixin:
             return {"error": _data_dir_choice_error_message("")}
         i18n.set_lang(store.get_lang())
         try:
+            self.set_runtime_theme_pref(store.get_theme())
             self._titlebar.set_theme(store.resolve_theme(store.get_theme()))
         except Exception:  # noqa: BLE001
             pass
+        sync_tb = getattr(self, "_sync_custom_titlebar_mode", None)
+        if callable(sync_tb):
+            try:
+                sync_tb(store.get_ui_custom_titlebar())
+            except Exception:  # noqa: BLE001
+                pass
         self._refresh_window_title()
         applog.log_settings_event("settings", "data folder changed", level="INFO")
         out = {"ok": True}
@@ -505,13 +615,19 @@ class SettingsMixin:
 
     def open_snapshot_dir(self) -> dict:
         """在资源管理器中打开当前快照存放目录。"""
-        try:
-            path = store.default_snapshot_dir()
-        except OSError:
-            return {"error": i18n.t(
-                "这个文件夹无法使用，系统拒绝访问该位置；请另选一个当前运行账户可以写入的文件夹。",
-                "This folder cannot be used because the system refused access to that location; choose another folder the current account can write to.",
-            )}
+        path = ""
+        if not getattr(self, "_owns_backend", True) and getattr(self, "_backend_port", 0) > 0:
+            st, body = self._post_backend_json("/api/cmd/settings.get", {}, timeout=2.0)
+            if st == 200 and body.get("ok"):
+                path = str((body.get("data") or {}).get("snapshot_dir") or "")
+        if not path:
+            try:
+                path = store.default_snapshot_dir()
+            except OSError:
+                return {"error": i18n.t(
+                    "这个文件夹无法使用，系统拒绝访问该位置；请另选一个当前运行账户可以写入的文件夹。",
+                    "This folder cannot be used because the system refused access to that location; choose another folder the current account can write to.",
+                )}
         try:
             os.startfile(path)  # noqa: S606 - 打开的是自己管理的目录
         except OSError:
@@ -532,8 +648,10 @@ class SettingsMixin:
             code = store.set_theme(theme)
         except OSError:
             applog.warn("theme setting not saved | reason=storage_unavailable")
-            code = store.get_theme()
+            code = store._normalize_theme(theme)
         resolved = store.resolve_theme(code)
+        if hasattr(self, "set_runtime_theme_pref"):
+            self.set_runtime_theme_pref(code)
         try:
             self._titlebar.set_theme(resolved)
         except Exception:  # noqa: BLE001

@@ -237,3 +237,89 @@ def test_actual_size_meta_roundtrip(tmp_path):
         packed.actual_size_total, packed.actual_size_recorded,
         packed.actual_size_unrecorded,
     ) == (8192, True, 1)
+
+
+def test_legacy_deflated_dbz_still_extractable(tmp_path):
+    """历史 DEFLATE 压缩的旧版 .dbz 在新版本下仍可无缝读取与解压。"""
+    import zipfile
+
+    db = str(tmp_path / "legacy.db")
+    meta = _write_sample(db, root=r"C:\legacy")
+    legacy_dbz = str(tmp_path / "legacy.dbz")
+    from core.compress import _meta_to_json
+
+    with zipfile.ZipFile(legacy_dbz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("meta.json", _meta_to_json(meta))
+        zf.write(db, arcname="data.db")
+
+    loaded = read_meta_any(legacy_dbz)
+    assert loaded.root == r"C:\legacy"
+    assert loaded.file_count == 2
+    extracted = ensure_db_path(legacy_dbz)
+    assert os.path.isfile(extracted) and os.path.getsize(extracted) > 0
+
+
+def test_read_meta_and_update_note_catch_unsupported_compression(tmp_path, monkeypatch):
+    """遇到当前运行库不支持的压缩方法（NotImplementedError）时须转为受控业务异常。"""
+    import zipfile
+    from core.compress import CompressError, update_dbz_note
+    from core.snapshot import SnapshotError
+
+    db = str(tmp_path / "u.db")
+    _write_sample(db, root=r"C:\u")
+    dbz = compress_db(db)
+
+    def _raise_ni(self, *args, **kwargs):
+        raise NotImplementedError("unsupported compression method 99")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", _raise_ni)
+    with pytest.raises(SnapshotError):
+        read_meta_any(dbz)
+    with pytest.raises(CompressError):
+        update_dbz_note(dbz, "new note")
+
+    # data.db 流式解压阶段抛 NotImplementedError 时也须清理临时文件并转为 CompressError
+    monkeypatch.undo()
+    orig_open = zipfile.ZipFile.open
+
+    def _raise_on_data_read(self, name, mode="r", *args, **kwargs):
+        if mode == "r" and getattr(name, "filename", name) == "data.db":
+            raise NotImplementedError("unsupported compression method 99")
+        return orig_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _raise_on_data_read)
+    with pytest.raises(CompressError):
+        update_dbz_note(dbz, "new note 2")
+    assert [f for f in os.listdir(tmp_path) if "note-partial" in f] == []
+
+    # 流式解压读取阶段抛出底层压缩流损坏（EOFError / zlib.error）时同样清理临时文件
+    def _raise_eof_on_data_read(self, name, mode="r", *args, **kwargs):
+        if mode == "r" and getattr(name, "filename", name) == "data.db":
+            raise EOFError("truncated stream")
+        return orig_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _raise_eof_on_data_read)
+    with pytest.raises(CompressError):
+        update_dbz_note(dbz, "new note 3")
+    assert [f for f in os.listdir(tmp_path) if "note-partial" in f] == []
+
+
+def test_update_dbz_note_streams_and_preserves_db_bytes(tmp_path):
+    """流式修改 .dbz 备注须保持内部 data.db 字节完全一致且不遗留临时文件。"""
+    from core.compress import update_dbz_note
+
+    db = str(tmp_path / "note_stream.db")
+    _write_sample(db, root=r"C:\note_stream")
+    with open(db, "rb") as fh:
+        orig_bytes = fh.read()
+
+    dbz = compress_db(db)
+    assert update_dbz_note(dbz, "流式改备注验证") == "流式改备注验证"
+    assert read_meta_any(dbz).note == "流式改备注验证"
+
+    extracted = ensure_db_path(dbz)
+    with open(extracted, "rb") as fh:
+        assert fh.read() == orig_bytes
+    # 目标目录下不应残留 .note-partial 临时文件
+    leftovers = [f for f in os.listdir(tmp_path) if "note-partial" in f]
+    assert leftovers == []

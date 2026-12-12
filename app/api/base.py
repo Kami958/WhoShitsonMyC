@@ -2,16 +2,223 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import threading
-
-import webview  # pywebview
+import time
+from typing import TYPE_CHECKING, Any
 
 from core import applog, i18n, store
 from core.differ import Diff
 from titlebar import TitleBarTheme
 
+from app import bootstrap as _bootstrap
 from app.bootstrap import _window_title
+
+if TYPE_CHECKING:
+    from app.native_webview import NativeWindow
+
+_FLASHWINFO_CLS: Any = None
+
+
+def _get_flashwinfo_cls() -> Any:
+    """惰性创建并缓存 Win32 FLASHWINFO 结构体，避免重复定义触发 argtypes 冲突。"""
+    global _FLASHWINFO_CLS
+    if _FLASHWINFO_CLS is None:
+        from ctypes import wintypes
+
+        class _FLASHWINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("hwnd", wintypes.HWND),
+                ("dwFlags", wintypes.DWORD),
+                ("uCount", wintypes.UINT),
+                ("dwTimeout", wintypes.DWORD),
+            ]
+
+        _FLASHWINFO_CLS = _FLASHWINFO
+    return _FLASHWINFO_CLS
+
+
+def _flash_taskbar_if_unfocused(hwnd: int, *, count: int = 3, user32: Any = None) -> dict:
+    """当桌面主窗口处于无焦点状态时，通过 FLASHW_TRAY 温和闪烁底部任务栏图标提醒用户。"""
+    if os.name != "nt" and user32 is None:
+        return {"ok": True, "flashed": False, "reason": "non_windows"}
+    try:
+        hwnd_int = int(hwnd or 0)
+    except (TypeError, ValueError):
+        hwnd_int = 0
+    if hwnd_int <= 0:
+        return {"ok": True, "flashed": False, "reason": "no_hwnd"}
+
+    try:
+        u32 = user32 if user32 is not None else ctypes.WinDLL("user32", use_last_error=True)
+    except Exception:  # noqa: BLE001
+        return {"ok": True, "flashed": False, "reason": "api_failed"}
+
+    try:
+        if isinstance(u32, ctypes.CDLL):
+            from ctypes import wintypes
+
+            fg_fn = getattr(u32, "GetForegroundWindow", None)
+            if callable(fg_fn):
+                fg_fn.argtypes = []
+                fg_fn.restype = wintypes.HWND
+            ga_fn = getattr(u32, "GetAncestor", None)
+            if callable(ga_fn):
+                ga_fn.argtypes = [wintypes.HWND, wintypes.UINT]
+                ga_fn.restype = wintypes.HWND
+
+        fg_fn = getattr(u32, "GetForegroundWindow", None)
+        fg = int((fg_fn() if callable(fg_fn) else 0) or 0)
+        if fg == hwnd_int:
+            return {"ok": True, "flashed": False, "reason": "focused"}
+        ga_fn = getattr(u32, "GetAncestor", None)
+        if fg and callable(ga_fn):
+            try:
+                if int(ga_fn(fg, 3) or 0) == hwnd_int:
+                    return {"ok": True, "flashed": False, "reason": "focused"}
+            except Exception:  # noqa: BLE001
+                pass
+
+        flash_fn = getattr(u32, "FlashWindowEx", None)
+        if not callable(flash_fn):
+            return {"ok": True, "flashed": False, "reason": "api_failed"}
+
+        flash_cls = _get_flashwinfo_cls()
+        if isinstance(u32, ctypes.CDLL) and hasattr(flash_fn, "argtypes"):
+            from ctypes import wintypes
+
+            flash_fn.argtypes = [ctypes.POINTER(flash_cls)]
+            flash_fn.restype = wintypes.BOOL
+        fi = flash_cls()
+        fi.cbSize = ctypes.sizeof(flash_cls)
+        fi.hwnd = hwnd_int
+        fi.dwFlags = 0x00000002  # FLASHW_TRAY：仅温和闪烁底部任务栏图标
+        fi.uCount = max(1, min(6, int(count)))
+        fi.dwTimeout = 0
+        flash_fn(ctypes.byref(fi))
+        return {"ok": True, "flashed": True}
+    except Exception:  # noqa: BLE001
+        return {"ok": True, "flashed": False, "reason": "api_failed"}
+
+
+def _present_window_if_unfocused(hwnd: int, *, flash_count: int = 3, user32: Any = None) -> dict:
+    """当桌面主窗口未获焦点时，执行一次性置顶抬到前台再立即释放常驻置顶，最小化时先行还原。"""
+    if os.name != "nt" and user32 is None:
+        return {"ok": True, "presented": False, "flashed": False, "reason": "non_windows"}
+    try:
+        hwnd_int = int(hwnd or 0)
+    except (TypeError, ValueError):
+        hwnd_int = 0
+    if hwnd_int <= 0:
+        return {"ok": True, "presented": False, "flashed": False, "reason": "no_hwnd"}
+
+    try:
+        u32 = user32 if user32 is not None else ctypes.WinDLL("user32", use_last_error=True)
+    except Exception:  # noqa: BLE001
+        return {"ok": True, "presented": False, "flashed": False, "reason": "api_failed"}
+
+    try:
+        is_cdll = isinstance(u32, ctypes.CDLL)
+        if is_cdll:
+            from ctypes import wintypes
+
+            for attr_name, argtypes, restype in (
+                ("GetForegroundWindow", [], wintypes.HWND),
+                ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+                ("IsIconic", [wintypes.HWND], wintypes.BOOL),
+                ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+                ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+                (
+                    "SetWindowPos",
+                    [
+                        wintypes.HWND,
+                        wintypes.HWND,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        wintypes.UINT,
+                    ],
+                    wintypes.BOOL,
+                ),
+                ("BringWindowToTop", [wintypes.HWND], wintypes.BOOL),
+                ("SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
+            ):
+                fn_cfg = getattr(u32, attr_name, None)
+                if callable(fn_cfg):
+                    fn_cfg.argtypes = argtypes
+                    fn_cfg.restype = restype
+
+        fg_fn = getattr(u32, "GetForegroundWindow", None)
+        fg = int((fg_fn() if callable(fg_fn) else 0) or 0)
+        if fg == hwnd_int:
+            return {"ok": True, "presented": False, "flashed": False, "reason": "focused"}
+        ga_fn = getattr(u32, "GetAncestor", None)
+        if fg and callable(ga_fn):
+            try:
+                if int(ga_fn(fg, 3) or 0) == hwnd_int:
+                    return {"ok": True, "presented": False, "flashed": False, "reason": "focused"}
+            except Exception:  # noqa: BLE001
+                pass
+
+        if is_cdll:
+            from ctypes import wintypes
+
+            hwnd_arg: Any = wintypes.HWND(hwnd_int)
+            topmost_arg: Any = wintypes.HWND(-1)
+            notopmost_arg: Any = wintypes.HWND(-2)
+        else:
+            hwnd_arg = hwnd_int
+            topmost_arg = -1
+            notopmost_arg = -2
+
+        is_iconic_fn = getattr(u32, "IsIconic", None)
+        is_visible_fn = getattr(u32, "IsWindowVisible", None)
+        show_win_fn = getattr(u32, "ShowWindow", None)
+        if callable(show_win_fn):
+            if callable(is_iconic_fn) and is_iconic_fn(hwnd_arg):
+                show_win_fn(hwnd_arg, 9)  # SW_RESTORE
+            elif callable(is_visible_fn) and not is_visible_fn(hwnd_arg):
+                show_win_fn(hwnd_arg, 5)  # SW_SHOW
+
+        set_pos_fn = getattr(u32, "SetWindowPos", None)
+        if callable(set_pos_fn):
+            swp_flags = 0x0001 | 0x0002 | 0x0010 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            set_pos_fn(hwnd_arg, topmost_arg, 0, 0, 0, 0, swp_flags)
+            set_pos_fn(hwnd_arg, notopmost_arg, 0, 0, 0, 0, swp_flags)
+
+        bring_top_fn = getattr(u32, "BringWindowToTop", None)
+        if callable(bring_top_fn):
+            bring_top_fn(hwnd_arg)
+        set_fg_fn = getattr(u32, "SetForegroundWindow", None)
+        if callable(set_fg_fn):
+            set_fg_fn(hwnd_arg)
+
+        flashed = False
+        fg_after = int((fg_fn() if callable(fg_fn) else 0) or 0)
+        if fg_after != hwnd_int and int(flash_count) > 0:
+            flash_fn = getattr(u32, "FlashWindowEx", None)
+            if callable(flash_fn):
+                flash_cls = _get_flashwinfo_cls()
+                if is_cdll and hasattr(flash_fn, "argtypes"):
+                    from ctypes import wintypes
+
+                    flash_fn.argtypes = [ctypes.POINTER(flash_cls)]
+                    flash_fn.restype = wintypes.BOOL
+                fi = flash_cls()
+                fi.cbSize = ctypes.sizeof(flash_cls)
+                fi.hwnd = hwnd_arg
+                fi.dwFlags = 0x00000002  # FLASHW_TRAY
+                fi.uCount = max(1, min(6, int(flash_count)))
+                fi.dwTimeout = 0
+                flash_fn(ctypes.byref(fi))
+                flashed = True
+        return {"ok": True, "presented": True, "flashed": flashed}
+    except Exception:  # noqa: BLE001
+        return {"ok": True, "presented": False, "flashed": False, "reason": "api_failed"}
 
 
 class ApiBase:
@@ -24,7 +231,7 @@ class ApiBase:
     """
 
     def __init__(self) -> None:
-        self._window: webview.Window | None = None
+        self._window: Any = None
         self._scan_thread: threading.Thread | None = None
         self._cancel = threading.Event()
         # 解析进程数的本机测试：只跑读取与解析，不落盘
@@ -79,13 +286,285 @@ class ApiBase:
             get_window=lambda: self._window,
             get_title_candidates=lambda: (_window_title(), "WhoShitsOnMyC"),
         )
-        # 构建期可选模块（AI 等）：discover 失败静默；core 零依赖 modules
-        self._modules: dict[str, object] = {}
-        self._init_modules()
+        self._backend = None
+        self._backend_port: int = 0
+        self._owns_backend: bool = True
+        self._gui_token: str = ""
+        self._allow_close: bool = False
+        self._last_taskbar_flash_at: float = 0.0
+        # 双进程模式下 GUI 进程内存态实时追踪当前主题偏好（light/dark/auto），不写盘
+        self._runtime_theme_pref: str = ""
 
-    def set_window(self, window: "webview.Window") -> None:
+    def bind_backend(
+        self,
+        backend_service: object | None,
+        *,
+        port: int = 0,
+        owns_backend: bool = True,
+        gui_token: str = "",
+    ) -> None:
+        """绑定唯一后端服务实例或外部常驻后端端口及桌面会话凭据。"""
+        self._backend = backend_service
+        self._backend_port = int(port or getattr(backend_service, "port", 0) or 0)
+        self._owns_backend = bool(owns_backend)
+        tok = str(gui_token or getattr(backend_service, "gui_token", "") or "").strip()
+        if not tok and self._backend_port > 0:
+            try:
+                from backend.runtime_state import read_gui_token
+
+                tok = read_gui_token(expected_port=self._backend_port)
+            except Exception:  # noqa: BLE001
+                tok = ""
+        self._gui_token = tok
+
+    def get_gui_token(self) -> str:
+        """返回本桌面窗口进程与后端通信的会话凭据（仅本地原生桥接可见）。"""
+        return str(self._gui_token or "")
+
+    def _post_backend_json(
+        self, path: str, body: dict | None = None, *, timeout: float = 3.0
+    ) -> tuple[int, dict]:
+        """向当前绑定的本地后端发 JSON POST 请求。"""
+        import json
+        import urllib.error
+        import urllib.request
+
+        port = int(self._backend_port or getattr(self._backend, "port", 0) or 0)
+        if port <= 0:
+            return 0, {}
+        url = f"http://127.0.0.1:{port}{path}"
+        data = json.dumps(body or {}).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "X-Wsmc-Source": "gui",
+            "X-Wsmc-Lang": i18n.get_lang(),
+        }
+        if self._gui_token:
+            headers["X-Wsmc-Token"] = self._gui_token
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return exc.code, {}
+        except Exception:  # noqa: BLE001
+            return 0, {}
+
+    def is_backend_safety_risk_accepted(self) -> bool:
+        """查询当前后端是否已通过数据安全风险确认（未同意时关闭主窗口应直接退出软件）。"""
+        if self._owns_backend and self._backend is not None and hasattr(self._backend, "is_safety_risk_accepted"):
+            return bool(self._backend.is_safety_risk_accepted())
+        if not self._owns_backend and self._backend_port > 0:
+            st, body = self._post_backend_json("/api/cmd/safety.status", {}, timeout=1.5)
+            if st == 200 and body.get("ok"):
+                return bool((body.get("data") or {}).get("accepted", False))
+        return not bool(store.get_safety_risk_prompt())
+
+    def get_backend_close_action(self) -> str:
+        """读取后端权威的关闭主窗口行为（避免双进程下 GUI 进程读到旧内存缓存）。"""
+        if not self._owns_backend and self._backend_port > 0:
+            st, body = self._post_backend_json("/api/cmd/settings.get", {}, timeout=1.5)
+            if st == 200 and body.get("ok"):
+                val = str((body.get("data") or {}).get("close_action") or "ask").lower()
+                if val in ("ask", "tray", "exit"):
+                    return val
+        return store.get_close_action()
+
+    def get_backend_tray_keep_alive(self) -> bool:
+        """读取后端权威的托盘窗口休眠保活开关（避免双进程下 GUI 进程读到旧缓存）。"""
+        if not self._owns_backend and self._backend_port > 0:
+            st, body = self._post_backend_json("/api/cmd/settings.get", {}, timeout=1.5)
+            if st == 200 and body.get("ok"):
+                return bool((body.get("data") or {}).get("tray_keep_alive", False))
+        return bool(store.get_tray_keep_alive())
+
+    def set_runtime_theme_pref(self, theme: str) -> None:
+        """仅更新 GUI 进程内存中的当前主题偏好（light/dark/auto），供系统主题变更回调判断。"""
+        val = str(theme or "").strip().lower()
+        if val in ("light", "dark", "auto"):
+            self._runtime_theme_pref = val
+
+    def get_runtime_theme_pref(self) -> str:
+        """返回 GUI 进程当前生效的主题偏好；未显式同步过时回落 store.get_theme()。"""
+        if self._runtime_theme_pref in ("light", "dark", "auto"):
+            return self._runtime_theme_pref
+        return store.get_theme()
+
+    def request_backend_shutdown(
+        self,
+        *,
+        timeout: float = 3.0,
+        force: bool = False,
+        reason: str = "user_exit",
+        close_gui: bool = True,
+    ) -> dict:
+        """请求唯一后端优雅退出；若有活跃长任务则默认拒绝并返回 BUSY，force=True 时强制取消任务并退出。"""
+        if self._owns_backend and self._backend is not None:
+            sched = getattr(self._backend, "scheduler", None)
+            if sched is not None and not sched.is_idle():
+                if force:
+                    try:
+                        sched.cancel_task()
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    return {
+                        "code": "BUSY",
+                        "error": i18n.t(
+                            "后台仍有正在执行的任务，请等待完成或取消后再退出软件。",
+                            "A background task is still running. Wait for it to finish or cancel it before exiting.",
+                        ),
+                    }
+            return {"ok": True}
+        if self._backend_port <= 0:
+            return {"ok": True}
+        st, body = self._post_backend_json(
+            "/api/control/shutdown",
+            {
+                "reason": str(reason or "user_exit"),
+                "force": bool(force),
+                "close_gui": bool(close_gui),
+            },
+            timeout=timeout,
+        )
+        if not force and (st == 409 or (body.get("error") or {}).get("code") == "BUSY"):
+            return {
+                "code": "BUSY",
+                "error": i18n.t(
+                    "后台仍有正在执行的任务，请等待完成或取消后再退出软件。",
+                    "A background task is still running. Wait for it to finish or cancel it before exiting.",
+                ),
+            }
+        return {"ok": True}
+
+    def sync_window_chrome(
+        self,
+        theme: str | dict | None = None,
+        lang: str | None = None,
+        open_devtools: bool = False,
+        is_admin: bool | None = None,
+    ) -> dict:
+        """前端经后端更新主题/语言/开发者工具或权限状态后，同步本地窗口原生外观。
+
+        兼容前端薄适配层传入单个选项字典 ``{theme, lang, open_devtools/dev_tools, is_admin}``
+        或按位置依次传参两种调用方式。
+        """
+        has_is_admin = is_admin is not None
+        custom_tb: bool | None = None
+        bg_color: str = ""
+        if isinstance(theme, dict):
+            opts = theme
+            theme = opts.get("theme")
+            lang = opts.get("lang")
+            if "open_devtools" in opts:
+                open_devtools = bool(opts.get("open_devtools"))
+            elif "dev_tools" in opts:
+                open_devtools = bool(opts.get("dev_tools"))
+            if "is_admin" in opts:
+                raw_admin = opts.get("is_admin")
+                is_admin = None if raw_admin is None else bool(raw_admin)
+                has_is_admin = True
+            if "custom_titlebar" in opts and opts.get("custom_titlebar") is not None:
+                parsed_ctb = store._as_bool(opts.get("custom_titlebar"))
+                if parsed_ctb is not None:
+                    custom_tb = parsed_ctb
+            if "bg_color" in opts and opts.get("bg_color"):
+                bg_color = str(opts.get("bg_color") or "").strip()
+        if has_is_admin:
+            _bootstrap._backend_is_admin = is_admin  # noqa: SLF001
+        if lang:
+            i18n.set_lang(str(lang))
+        if theme:
+            self.set_runtime_theme_pref(str(theme))
+            try:
+                self._titlebar.set_theme(store.resolve_theme(str(theme)))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._refresh_window_title()
+        except Exception:  # noqa: BLE001
+            pass
+        if custom_tb is not None:
+            sync_tb = getattr(self, "_sync_custom_titlebar_mode", None)
+            if callable(sync_tb):
+                try:
+                    sync_tb(custom_tb)
+                except Exception:  # noqa: BLE001
+                    pass
+        if bg_color:
+            set_bg = getattr(self, "set_window_bg_color", None)
+            if callable(set_bg):
+                try:
+                    set_bg(bg_color)
+                except Exception:  # noqa: BLE001
+                    pass
+        if open_devtools:
+            self._open_devtools()
+        return {"ok": True}
+
+    def flash_window_taskbar(self, count: int = 3) -> dict:
+        """若桌面主窗口当前未获焦点，则通过任务栏温和闪烁提醒用户注意（含 3 秒节流）。"""
+        now = time.monotonic()
+        if now - float(self._last_taskbar_flash_at or 0.0) < 3.0:
+            return {"ok": True, "flashed": False, "reason": "throttled"}
+        hwnd = 0
+        try:
+            if getattr(self, "_titlebar", None) is not None:
+                hwnd = int(self._titlebar.hwnd() or 0)
+        except Exception:  # noqa: BLE001
+            hwnd = 0
+        res = _flash_taskbar_if_unfocused(hwnd, count=count)
+        if res.get("flashed"):
+            self._last_taskbar_flash_at = now
+        return res
+
+    def present_window_for_ai(self, count: int = 3) -> dict:
+        """当 AI 开始操控或请求恢复界面且主窗口未获焦点时，进行一次性置顶抬到前台再释放常驻置顶（含 3 秒节流）。"""
+        now = time.monotonic()
+        if now - float(self._last_taskbar_flash_at or 0.0) < 3.0:
+            return {"ok": True, "presented": False, "flashed": False, "reason": "throttled"}
+        hwnd = 0
+        try:
+            if getattr(self, "_titlebar", None) is not None:
+                hwnd = int(self._titlebar.hwnd() or 0)
+        except Exception:  # noqa: BLE001
+            hwnd = 0
+        res = _present_window_if_unfocused(hwnd, flash_count=count)
+        if res.get("presented") or res.get("flashed"):
+            self._last_taskbar_flash_at = now
+        return res
+
+    def set_window(self, window: Any) -> None:
         """由启动代码注入窗口引用，用于向前端推事件、开原生对话框。"""
         self._window = window
+
+    def _close_diff_locked(self) -> None:
+        """在持有对比会话锁的前提下关闭活跃 Diff 与预热索引，释放全部文件句柄。"""
+        with self._diff_lock:
+            self._close_diff()
+
+    def _close_diff_if_matches(self, path: str) -> None:
+        """若活跃 Diff 持有 ``path``（按规范化路径忽略大小写与斜杠差异），则先关闭它。"""
+        raw = str(path or "").strip()
+        if not raw:
+            return
+        norm_target = os.path.normcase(os.path.abspath(raw))
+        with self._diff_lock:
+            key = self._diff_key
+            if not key:
+                return
+            for side in key[:2]:
+                if side and os.path.normcase(os.path.abspath(str(side))) == norm_target:
+                    self._close_diff()
+                    return
 
     def _emit(self, event: str, payload: dict) -> None:
         """向前端推送一个事件（调用前端注册的 ``window.__onPyEvent``）。"""
@@ -98,38 +577,18 @@ class ApiBase:
         )
 
     def _open_devtools(self) -> bool:
-        """在当前窗口打开开发者工具面板；拿不到内核控件时返回 False。
-
-        只在设置页勾选该开关并保存时调用，不参与启动流程（启动那条走
-        ``webview.start(debug=True)``）。内核控件只能在界面线程访问，直接
-        从后台线程取 ``CoreWebView2`` 会抛 InvalidOperationException，因此
-        经表单的 BeginInvoke 排过去再取，不阻塞保存流程。
-        """
+        """在当前窗口打开开发者工具面板；拿不到内核控件时返回 False。"""
         window = self._window
-        form = getattr(window, "native", None) if window is not None else None
-        if form is None:
+        if window is None:
             return False
-
-        def _run() -> None:
+        native_open = getattr(window, "open_devtools", None)
+        if callable(native_open):
             try:
-                for ctrl in form.Controls:
-                    core = getattr(ctrl, "CoreWebView2", None)
-                    if core is not None:
-                        core.OpenDevToolsWindow()
-                        return None
-            except Exception as exc:  # noqa: BLE001 - 打不开面板不影响设置保存
+                return bool(native_open())
+            except Exception as exc:  # noqa: BLE001
                 applog.exception("open devtools failed", exc)
-            return None
-
-        try:
-            # 延迟导入：此处 .NET 运行与 WinForms 已由界面库加载
-            from System import Func, Type
-
-            form.BeginInvoke(Func[Type](_run))
-        except Exception as exc:  # noqa: BLE001
-            applog.exception("open devtools failed", exc)
-            return False
-        return True
+                return False
+        return False
 
     # ---- 迁移过程中问用户 -------------------------------------------------
 
@@ -178,111 +637,5 @@ class ApiBase:
             self._ask_result = act
             self._ask_event.set()
         return {"ok": True}
-
-    # ---- 可选模块（AI 等） -------------------------------------------------
-
-    def _init_modules(self) -> None:
-        """发现并实例化构建期可选模块；失败静默。
-
-        当前产品默认不启用 AI：``modules.discover`` 默认不注册 ai。
-        代码与 ``modules/ai/`` 仍保留；重新接入见 ``assets/docs/ai-reenable.md``。
-        """
-        try:
-            from modules import discover
-        except ImportError:
-            self._modules = {}
-            return
-        ctx = {
-            "emit": self._emit,
-            "app_data_dir": store.app_data_dir,
-            "t": i18n.t,
-            "get_lang": i18n.get_lang,
-            # AI 清理 packing：一层子项，与 get_children 同源（AI 启用时才有消费者）
-            "get_diff_children": self._get_diff_children_for_modules,
-        }
-        mods: dict[str, object] = {}
-        try:
-            factories = discover()
-        except Exception as exc:  # noqa: BLE001
-            applog.exception("module discover failed", exc)
-            self._modules = {}
-            return
-        for name, factory in (factories or {}).items():
-            try:
-                inst = factory(ctx)
-            except Exception as exc:  # noqa: BLE001
-                applog.exception(f"module {name} create failed", exc)
-                continue
-            if inst is not None:
-                mods[str(name)] = inst
-        self._modules = mods
-        if mods:
-            applog.info(f"modules loaded: {', '.join(sorted(mods))}")
-        else:
-            # 默认路径：无 AI 时这里就是 (none)
-            applog.info("modules loaded: (none)")
-
-    def list_modules(self) -> dict:
-        """返回可用模块表，如 ``{"ai": True}``。"""
-        return {name: True for name in self._modules}
-
-    def module_invoke(
-        self, module: str, method: str, kwargs: dict | None = None
-    ) -> dict:
-        """统一分发到模块实例；只允许 PUBLIC_METHODS 白名单。
-
-        不要给 Api 动态 setattr——pywebview 桥的方法枚举时机不可控。
-        """
-        name = str(module or "")
-        meth = str(method or "")
-        inst = self._modules.get(name)
-        if inst is None:
-            return {
-                "error": i18n.t(
-                    f"模块不可用：{name or '?'}",
-                    f"Module unavailable: {name or '?'}",
-                )
-            }
-        public = getattr(inst, "PUBLIC_METHODS", None)
-        if public is None:
-            public = frozenset()
-        if meth not in public:
-            return {
-                "error": i18n.t(
-                    f"方法不可用：{meth or '?'}",
-                    f"Method unavailable: {meth or '?'}",
-                )
-            }
-        fn = getattr(inst, meth, None)
-        if not callable(fn):
-            return {
-                "error": i18n.t(
-                    f"方法不可用：{meth or '?'}",
-                    f"Method unavailable: {meth or '?'}",
-                )
-            }
-        body = dict(kwargs or {})
-        try:
-            result = fn(**body)
-        except TypeError as exc:
-            return {
-                "error": i18n.t(
-                    f"参数错误：{exc}",
-                    f"Invalid arguments: {exc}",
-                )
-            }
-        except Exception as exc:  # noqa: BLE001
-            applog.exception(f"module_invoke {name}.{meth} failed", exc)
-            return {
-                "error": i18n.t(
-                    f"调用失败：{exc}",
-                    f"Call failed: {exc}",
-                )
-            }
-        if result is None:
-            return {"ok": True}
-        if isinstance(result, dict):
-            return result
-        return {"ok": True, "result": result}
 
     # ---- 快照列举 / 选择目录 -------------------------------------------

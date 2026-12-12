@@ -10,11 +10,18 @@ import os
 _SINGLE_INSTANCE_MUTEX = "Local\\WhoShitsOnMyC_SingleInstance"
 
 
+def _make_shared_mutex_sa():
+    """构造允许同登录会话普通/管理员进程互访的 SECURITY_ATTRIBUTES（委托 ``core.win_env``）。"""
+    from core.win_env import make_shared_mutex_sa
+
+    return make_shared_mutex_sa()
+
+
 def _acquire_single_instance() -> bool:
     """登记本进程为唯一实例；已有实例在运行返回 False。
 
-    非 Windows 平台不做检测恒返回 True；互斥量申请失败也放行，
-    不让检测本身拦住启动。
+    非 Windows 平台不做检测恒返回 True；若遇到 ERROR_ACCESS_DENIED (5)
+    说明高权限实例已持有同名互斥量，必须返回 False。
     """
     global _single_instance_handle
     if os.name != "nt":
@@ -28,10 +35,26 @@ def _acquire_single_instance() -> bool:
         kernel32.CreateMutexW.argtypes = [
             ctypes.c_void_p, wintypes.BOOL, ctypes.c_wchar_p
         ]
-        handle = kernel32.CreateMutexW(None, True, _SINGLE_INSTANCE_MUTEX)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        sa, sd = _make_shared_mutex_sa()
+        try:
+            sa_ptr = ctypes.byref(sa) if sa is not None else None
+            handle = kernel32.CreateMutexW(sa_ptr, True, _SINGLE_INSTANCE_MUTEX)
+            err = ctypes.get_last_error()
+        finally:
+            if sd is not None and sd.value:
+                try:
+                    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+                    kernel32.LocalFree.restype = ctypes.c_void_p
+                    kernel32.LocalFree(sd)
+                except Exception:  # noqa: BLE001
+                    pass
         if not handle:
+            if err == 5:  # ERROR_ACCESS_DENIED: 高权限实例已持有互斥量
+                return False
             return True
-        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if err == 183:  # ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(ctypes.c_void_p(handle))
             return False
         _single_instance_handle = handle
@@ -40,38 +63,18 @@ def _acquire_single_instance() -> bool:
         return True
 
 
+def _matches_app_window_title(title: str) -> bool:
+    """判断窗口标题是否属于本程序主窗口（委托 ``core.win_env``）。"""
+    from core.win_env import matches_app_window_title
+
+    return matches_app_window_title(title)
+
+
 def _activate_existing_window() -> bool:
-    """把已运行实例的主窗口还原并带到前台；找不到返回 False。"""
-    if os.name != "nt":
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
+    """把已运行实例的主窗口还原并带到前台；找不到返回 False（委托 ``core.win_env``）。"""
+    from core.win_env import activate_existing_app_window
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        found: list[int] = []
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def on_window(hwnd, _lparam):
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length > 0 and user32.IsWindowVisible(hwnd):
-                buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buf, length + 1)
-                title = buf.value
-                if title == "WhoShitsOnMyC" or title.startswith("WhoShitsOnMyC "):
-                    found.append(hwnd)
-                    return False
-            return True
-
-        if not user32.EnumWindows(on_window, 0) or not found:
-            return False
-        hwnd = found[0]
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
-        return True
-    except Exception:  # noqa: BLE001 - 激活失败退回弹提示，不拦退出
-        return False
+    return activate_existing_app_window(topmost_nudge=False)
 
 
 _single_instance_handle = None
@@ -89,7 +92,9 @@ def _release_single_instance() -> None:
     try:
         import ctypes
 
-        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_single_instance_handle))
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(ctypes.c_void_p(_single_instance_handle))
     except Exception as exc:  # noqa: BLE001 - 放锁失败不影响后续启动新进程
         applog.warn(f"release single instance failed: {exc}")
     _single_instance_handle = None
@@ -115,10 +120,7 @@ def _warn_already_running() -> None:
         ),
     )
     title = "WhoShitsOnMyC"
-    try:
-        import ctypes
+    from core.win_env import show_message_box
 
-        # MB_OK | MB_ICONWARNING
-        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30)
-    except Exception:  # noqa: BLE001
+    if not show_message_box(msg, title, 0x30):
         applog.warn(f"already running (MessageBox failed): {msg}")

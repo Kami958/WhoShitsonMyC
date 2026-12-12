@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import itertools
 import os
 import shutil
 import stat
@@ -32,8 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .i18n import t
-from . import applog, packenv
-from .models import SnapshotMeta, clean_link_target
+from . import applog
+from .models import SnapshotMeta, clean_link_target, parse_schedule_run_id
 from .snapshot import EntryRow, NullWriter, SnapshotWriter
 
 # 进度回调：progress(files_scanned: int, current_dir: str)
@@ -55,10 +54,15 @@ _ROWS_DONE = object()
 _TASK_DONE = object()
 # reparse 目录行的哨兵前缀：drain 侧据此识别并累计目录数。
 _REPARSE_DIR = "reparse_dir"
+# 已完成目录行批次的哨兵前缀（dir_count 已在持锁传播时累加）。
+_DIR_BATCH = "dir_batch"
+_IS_NT = os.name == "nt"
 
 # 孤立 UTF-16 代理项：任何高位/低位代理码点。合法的增补平面字符在 str 里
 # 已是单个码点，不会命中。见 _safe_name。
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_LONE_SURROGATE_SEARCH = _LONE_SURROGATE_RE.search
+_LONE_SURROGATE_SUB = _LONE_SURROGATE_RE.sub
 
 
 class ScanCancelled(Exception):
@@ -125,13 +129,11 @@ def _safe_name(name: str) -> str:
     """
     if name.isascii():
         return name
-    try:
-        name.encode("utf-8")
-    except UnicodeEncodeError:
-        # 每个孤立代理项替换为一个 U+FFFD，与 MFT 解析路径的
-        # errors="replace" 行为一致：同一文件两种扫描路径结果相同
-        return _LONE_SURROGATE_RE.sub("\ufffd", name)
-    return name
+    if _LONE_SURROGATE_SEARCH(name) is None:
+        return name
+    # 每个孤立代理项替换为一个 U+FFFD，与 MFT 解析路径的
+    # errors="replace" 行为一致：同一文件两种扫描路径结果相同
+    return _LONE_SURROGATE_SUB("\ufffd", name)
 
 
 def _link_target(path: str) -> str:
@@ -157,21 +159,12 @@ def query_free_size(path: str) -> int:
     """查询 ``path`` 所在盘的剩余空间（字节）。失败返回 0。
 
     供扫描入口在 ``scanned_at`` 附近调用，把结果写入 ``SnapshotMeta.free_size``。
-    ``path`` 可能尚不存在（如迁移的目标目录），此时沿路径向上找最近的已存在
-    祖先（通常是盘符根）再查询。
+    底层委托 :func:`core.fs_paths.query_free_bytes`。
     """
-    if not path:
-        return 0
-    cur = os.path.abspath(os.path.expanduser(path))
-    for _ in range(64):
-        try:
-            return shutil.disk_usage(cur).free
-        except (OSError, ValueError):
-            parent = os.path.dirname(cur)
-            if not parent or parent == cur:
-                return 0
-            cur = parent
-    return 0
+    from .fs_paths import query_free_bytes
+
+    free = query_free_bytes(path)
+    return int(free) if free is not None else 0
 
 
 class _Scan:
@@ -193,7 +186,8 @@ class _Scan:
         self.workers = workers
         self.on_link = on_link
 
-        self.ids = itertools.count(2)  # 1 号留给根
+        self._id_lock = threading.Lock()
+        self._next_id = 2  # 1 号留给根
         self.tasks: queue.SimpleQueue = queue.SimpleQueue()
         self.rows: queue.SimpleQueue = queue.SimpleQueue()
         self.tree_lock = threading.Lock()
@@ -201,42 +195,62 @@ class _Scan:
         self.current = ""                  # 最近在扫的目录（进度显示，弱一致即可）
         self.errors: list[BaseException] = []
         # worker 侧已发现的文件数（枚举完成即计，不依赖写库速度）
-        self._found_lock = threading.Lock()
         self.files_found = 0
+
+    def _alloc_id_range(self, count: int) -> int:
+        """按目录一次性精确领取 ``count`` 个连续行 ID，返回起始编号。
+
+        父目录入队前已完成领号，子目录枚举结束后再统一向单调递增计数器申领
+        所需 exact 长度，因此全局严格保证父目录 ID 小于全部子项 ID，既避免
+        跨目录预领造成的编号倒置与空号虚高，又将锁竞争保持在每目录一次。
+        """
+        with self._id_lock:
+            lo = self._next_id
+            self._next_id = lo + count
+            return lo
 
     # ---- worker 侧 ------------------------------------------------------
 
     def worker_loop(self) -> None:
-        """worker 线程体：不断取目录任务处理，直到收到退出标记。"""
+        """worker 线程体：本地深度优先接力首个子目录，空闲时再从共享队列取任务。"""
+        node: _DirNode | None = None
         while True:
-            node = self.tasks.get()
+            if node is None:
+                node = self.tasks.get()
             if node is _TASK_DONE or self.stop.is_set():
                 return
             try:
-                self._process_dir(node)
+                node = self._process_dir(node)
             except BaseException as exc:  # noqa: BLE001 - 记录后让主线程决定
                 self.errors.append(exc)
                 self.stop.set()
                 self.rows.put(_ROWS_DONE)  # 唤醒写入线程去处理错误
                 return
 
-    def _process_dir(self, node: _DirNode) -> None:
-        """枚举一个目录：文件行按目录批量入队，子目录建节点再入队。"""
+    def _process_dir(self, node: _DirNode) -> _DirNode | None:
+        """枚举一个目录：按目录精确领号，文件行批量入队，子目录首个本地接力。"""
         self.current = node.rel or self.meta.root
 
-        subdirs: list[_DirNode] = []
-        # 热路径用 EntryRow（NamedTuple），少一层 dataclass 分配；见 SnapshotWriter.add_rows
-        file_batch: list[EntryRow] = []
+        raw_subdirs: list[tuple[str, str, int]] = []
+        raw_reparse_dirs: list[tuple[str, int, int, str]] = []
+        raw_files: list[tuple[str, int, int, int, str]] = []
         files_size = 0
         parent_id = node.id
+        node_rel = node.rel
+        follow = self.follow
+        on_link = self.on_link
+        is_nt = _IS_NT
+        s_isdir = stat.S_ISDIR
+        sep = os.sep
+
         try:
             scan_it = os.scandir(node.abspath)
         except (PermissionError, OSError):
             # 整个目录无法读取：记为跳过。目录行仍会以 acc=0 产出。
             with self.tree_lock:
-                self.meta.skipped.append(node.rel)
-                self._finish_enumeration(node, subdirs, files_size)
-            return
+                self.meta.skipped.append(node_rel)
+                self._finish_enumeration(node, [], files_size, 0)
+            return None
 
         with scan_it:
             while True:
@@ -249,18 +263,21 @@ class _Scan:
                     break
 
                 # 存储与展示用的名字先净化；entry.path 保持原样供系统调用。
-                name = _safe_name(entry.name)
+                raw_name = entry.name
+                name = raw_name if raw_name.isascii() else _safe_name(raw_name)
 
                 try:
                     # 每项一次 stat：权限/类型/大小/mtime 一并拿到内存再分支。
                     st = entry.stat(follow_symlinks=False)
-                    tag = _reparse_tag(st)
+                    if is_nt:
+                        tag = st.st_reparse_tag or 0
+                        attrs = st.st_file_attributes
+                    else:
+                        tag = _reparse_tag(st)
+                        attrs = int(getattr(st, "st_file_attributes", 0))
                     # 目录判定：S_ISDIR 之外再认 FILE_ATTRIBUTE_DIRECTORY。
-                    # 目录符号链接（mklink /D）的 lstat 上 S_ISDIR 为 False，
-                    # 但属性位正确；只认 S_ISDIR 会把目录链接记成文件。
-                    attrs = int(getattr(st, "st_file_attributes", 0))
-                    is_dir = stat.S_ISDIR(st.st_mode) or bool(attrs & 0x10)
-                    descend = is_dir and (self.follow or not tag)
+                    is_dir = s_isdir(st.st_mode) or bool(attrs & 0x10)
+                    descend = is_dir and (follow or not tag)
                 except OSError:
                     descend = False
                     is_dir = False
@@ -272,78 +289,90 @@ class _Scan:
                         dir_mtime = int(st.st_mtime)
                     except (OSError, AttributeError):
                         dir_mtime = 0
-                    subdirs.append(
-                        _DirNode(
-                            id=next(self.ids),
-                            parent=node,
-                            name=name,
-                            rel=_child_rel(node.rel, name),
-                            abspath=entry.path,
-                            mtime=dir_mtime,
-                        )
-                    )
+                    raw_subdirs.append((name, entry.path, dir_mtime))
                 else:
                     # 链接项要多读一次目标；普通项零开销，遍历出来的绝大多数是普通项。
                     link_target = _link_target(entry.path) if tag else ""
-                    if tag and self.on_link is not None:
-                        self.on_link(_child_rel(node.rel, name), tag, link_target)
+                    if tag and on_link is not None:
+                        on_link(
+                            name if node_rel == "" else node_rel + sep + name,
+                            tag,
+                            link_target,
+                        )
                     if is_dir:
                         # 不深入的目录 = 重解析点（junction / 符号链接 / 其它）。
-                        # 记为目录行（is_dir=1、size=0、带 tag），不建子节点——
-                        # 避免把链接目录记成 0 字节文件。
                         try:
                             dir_mtime = int(st.st_mtime)
                         except (OSError, AttributeError):
                             dir_mtime = 0
-                        self.rows.put(
-                            (
-                                _REPARSE_DIR,
-                                EntryRow.directory(
-                                    next(self.ids),
-                                    parent_id,
-                                    name,
-                                    0,
-                                    dir_mtime,
-                                    reparse_tag=tag,
-                                    link_target=link_target,
-                                ),
-                            )
-                        )
+                        raw_reparse_dirs.append((name, dir_mtime, tag, link_target))
                     else:
                         # 文件、或不深入的符号链接/重解析点文件：取自身大小。
                         try:
-                            size, mtime = st.st_size, int(st.st_mtime)
+                            size = st.st_size
+                            mtime = int(st.st_mtime)
                         except (OSError, ValueError, AttributeError):
                             size, mtime = 0, 0
-                        file_batch.append(
-                            EntryRow.file(
-                                next(self.ids),
-                                parent_id,
-                                name,
-                                size,
-                                mtime,
-                                reparse_tag=tag,
-                                link_target=link_target,
-                            )
-                        )
+                        raw_files.append((name, size, mtime, tag, link_target))
                         files_size += size
 
-        # 按目录一次 put，减少队列操作次数（P4）。
-        if file_batch:
-            with self._found_lock:
-                self.files_found += len(file_batch)
+        subdirs: list[_DirNode] = []
+        reparse_dirs: list[tuple] = []
+        file_batch: list[tuple] = []
+        total_entries = len(raw_subdirs) + len(raw_reparse_dirs) + len(raw_files)
+        if total_entries:
+            eid = self._alloc_id_range(total_entries)
+            for name, abspath, dir_mtime in raw_subdirs:
+                subdirs.append(
+                    _DirNode(
+                        id=eid,
+                        parent=node,
+                        name=name,
+                        rel=name if node_rel == "" else node_rel + sep + name,
+                        abspath=abspath,
+                        mtime=dir_mtime,
+                    )
+                )
+                eid += 1
+            for name, dir_mtime, tag, link_target in raw_reparse_dirs:
+                reparse_dirs.append(
+                    (eid, parent_id, name, 0, 1, dir_mtime, tag, link_target, None)
+                )
+                eid += 1
+            for name, size, mtime, tag, link_target in raw_files:
+                file_batch.append(
+                    (eid, parent_id, name, size, 0, mtime, tag, link_target, None)
+                )
+                eid += 1
+
+        # 文件批与重解析点目录批在进入树锁之前先行入队，确保永远排在 _ROWS_DONE 之前
+        n_files = len(file_batch)
+        if n_files:
             self.rows.put(file_batch)
+        if reparse_dirs:
+            self.rows.put((_REPARSE_DIR, reparse_dirs))
 
         with self.tree_lock:
-            self._finish_enumeration(node, subdirs, files_size)
-        # 枚举完再入队子目录：保证 pending 计数先于任何子目录完成事件。
-        for child in subdirs:
-            self.tasks.put(child)
+            self._finish_enumeration(node, subdirs, files_size, n_files)
+        # 枚举完再分派子目录：首个由当前线程本地接力，其余放入共享队列供并发消费。
+        if not subdirs:
+            return None
+        if len(subdirs) > 1:
+            tasks_put = self.tasks.put
+            for child in subdirs[1:]:
+                tasks_put(child)
+        return subdirs[0]
 
     def _finish_enumeration(
-        self, node: _DirNode, subdirs: list[_DirNode], files_size: int
+        self,
+        node: _DirNode,
+        subdirs: list[_DirNode],
+        files_size: int,
+        n_files: int,
     ) -> None:
         """（须持 tree_lock）标记枚举完成，若无未完成子目录则触发完成传播。"""
+        if n_files:
+            self.files_found += n_files
         node.acc += files_size
         node.pending = len(subdirs)
         node.enumerated = True
@@ -351,29 +380,38 @@ class _Scan:
             self._complete(node)
 
     def _complete(self, node: _DirNode) -> None:
-        """（须持 tree_lock）目录完成：产出目录行并向上传播，循环代替递归。"""
+        """（须持 tree_lock）目录完成：合并连续完成的祖先目录一次入队，循环代替递归。"""
+        completed: list[tuple] = []
+        root_done = False
         while True:
-            self.rows.put(
-                EntryRow.directory(
+            parent = node.parent
+            completed.append(
+                (
                     node.id,
-                    node.parent.id if node.parent else None,
+                    parent.id if parent is not None else None,
                     node.name,
                     node.acc,
+                    1,
                     node.mtime,
+                    0,
+                    "",
+                    None,
                 )
             )
-            self.meta.dir_count += 1
-            parent = node.parent
             if parent is None:
-                # 根完成 = 全部完成。_ROWS_DONE 在持锁时投放，保证是队尾。
                 self.meta.total_size = node.acc
-                self.rows.put(_ROWS_DONE)
-                return
+                root_done = True
+                break
             parent.acc += node.acc
             parent.pending -= 1
             if not (parent.enumerated and parent.pending == 0):
-                return
+                break
             node = parent
+        if completed:
+            self.rows.put((_DIR_BATCH, completed))
+        if root_done:
+            # 根完成 = 全部完成。_ROWS_DONE 在持锁时紧随目录批投放，保证绝对在队尾。
+            self.rows.put(_ROWS_DONE)
 
     # ---- 写入侧（调用方线程）--------------------------------------------
 
@@ -386,10 +424,6 @@ class _Scan:
         同步；写库仍单独累计 ``meta.file_count``。按时间节流推送，避免
         evaluate_js 过频，也避免「每 N 条才跳一次」造成的前慢后跳。
 
-        队列约定：
-        - ``list[EntryRow]``：同一目录下的文件批（``EntryRow.file``，``is_dir=0``）
-        - 单条 ``EntryRow``：目录完成行（``EntryRow.directory``）
-
         Raises:
             ScanCancelled: 调用方请求取消。
             Exception: worker 线程内抛出的异常在此重新抛出。
@@ -401,12 +435,9 @@ class _Scan:
             if progress is None:
                 return
             now = time.perf_counter()
-            # 纯时间节流：路径与计数都随这次推送刷新，避免每批写库打桥
             if not force and now - last_prog_t < _PROGRESS_MIN_INTERVAL:
                 return
-            with self._found_lock:
-                n = self.files_found
-            n = max(n, self.meta.file_count)
+            n = max(self.files_found, self.meta.file_count)
             last_prog_t = now
             progress(n, self.current)
 
@@ -428,18 +459,31 @@ class _Scan:
                 if progress is not None:
                     progress(max(self.meta.file_count, self.files_found), self.current)
                 return
-            if isinstance(item, tuple) and item and item[0] == _REPARSE_DIR:
-                # 重解析点目录行（is_dir=1）：不计入文件数，单独累计目录数。
-                writer.add_row(item[1])
-                self.meta.dir_count += 1
-                continue
             if isinstance(item, list):
                 # 文件批：条数即文件数，不必再逐条看 is_dir
                 writer.add_rows(item)
                 self.meta.file_count += len(item)
+            elif isinstance(item, tuple) and item:
+                tag_kind = item[0]
+                if tag_kind is _DIR_BATCH:
+                    dirs_done = item[1]
+                    writer.add_rows(dirs_done)
+                    self.meta.dir_count += len(dirs_done)
+                elif tag_kind is _REPARSE_DIR:
+                    rows_rp = item[1]
+                    if isinstance(rows_rp, list):
+                        writer.add_rows(rows_rp)
+                        self.meta.dir_count += len(rows_rp)
+                    else:
+                        writer.add_row(rows_rp)
+                        self.meta.dir_count += 1
+                    continue
+                else:
+                    writer.add_row(item)
+                    if not item[4]:
+                        self.meta.file_count += 1
             else:
                 writer.add_row(item)
-                # 目录完成行 is_dir=1；若将来有单条文件行，is_dir=0 时仍计入
                 if not item.is_dir:
                     self.meta.file_count += 1
             _maybe_progress()
@@ -465,6 +509,8 @@ def scan_to_snapshot(
     timer: object | None = None,
     on_link: LinkCallback | None = None,
     no_mft: bool = False,
+    trigger_kind: str = "",
+    schedule_run_id: int | None = None,
 ) -> SnapshotMeta:
     """并行扫描 ``root``；给了 ``db_path`` 就写快照文件，没给就只扫描。
 
@@ -516,23 +562,14 @@ def scan_to_snapshot(
     workers = workers or max(1, os.cpu_count() or 1)
 
     # 盘符根 + NTFS + use_mft（默认开）：尝试 MFT，失败回退目录遍历。
-    # 解析进程数由 mft.parallel 按核数/记录量自推导，不传扫描线程数。
+    # 解析线程数由 mft.parallel 按核数/记录量自推导，不传扫描线程数。
     if not follow_symlinks and not no_mft:
         try:
             from .mft import MftUnavailable, is_mft_eligible, scan_mft_to_snapshot
         except ImportError:
             is_mft_eligible = None  # type: ignore[assignment]
         else:
-            # 打包运行时，展开目录若已读不出来，新启动的解析进程会读不到
-            # 标准库而启动失败（表现为若干个错误对话框）。这里先确认它可读，
-            # 读不到就直接走目录遍历，不冒这个险。源码运行时恒为可读。
-            pack_ok, pack_detail = packenv.check_pack_env()
-            if not pack_ok:
-                applog.warn(
-                    "pack env unreadable; skipping multiprocess parse"
-                    f" | detail={pack_detail}"
-                )
-            if pack_ok and is_mft_eligible(root):
+            if is_mft_eligible(root):
                 try:
                     if _mark:
                         _mark("mft_try")
@@ -547,6 +584,8 @@ def scan_to_snapshot(
                         on_link=on_link,
                         workers=mft_procs,
                         read_threads=mft_read,
+                        trigger_kind=trigger_kind,
+                        schedule_run_id=schedule_run_id,
                     )
                 except MftUnavailable as exc:
                     if _mark:
@@ -557,8 +596,20 @@ def scan_to_snapshot(
                         f" | detail={exc}"
                     )
                 # ScanCancelled 等向上抛
-    meta = SnapshotMeta(root=os.path.abspath(root), scanned_at=now or time.time())
+    t_walk0 = time.perf_counter()
+    applog.debug(
+        f"directory walk started | root={root} | workers={workers} | follow_symlinks={follow_symlinks}"
+    )
+    meta = SnapshotMeta(
+        root=os.path.abspath(root),
+        scanned_at=now or time.time(),
+        trigger_kind=str(trigger_kind or "").strip(),
+        schedule_run_id=parse_schedule_run_id(schedule_run_id),
+        scan_mode="walk",
+    )
     meta.free_size = query_free_size(root)
+    if progress is not None:
+        progress(0, meta.root)
 
     root_abs = _long_path(root)
     try:
@@ -605,9 +656,19 @@ def scan_to_snapshot(
                     _span_end("drain_rows")
             if _mark:
                 _mark("drain_done")
+            if progress is not None:
+                progress(
+                    meta.file_count,
+                    t("正在汇总目录", "Aggregating folders"),
+                )
             if _span_start:
                 _span_start("finalize")
             try:
+                if progress is not None and db_path is not None:
+                    progress(
+                        meta.file_count,
+                        t("正在建立索引", "Building index"),
+                    )
                 writer.finalize(meta)
             finally:
                 if _span_end:
@@ -618,6 +679,13 @@ def scan_to_snapshot(
         # 正常结束/取消/出错都确保 worker 收到退出标记，不留孤儿线程。
         scan._shutdown_workers()
 
+    meta.walk_s = round(max(0.0, time.perf_counter() - t_walk0), 3)
+    applog.debug(
+        "directory walk finished"
+        f" | root={meta.root} | workers={workers} | files={meta.file_count}"
+        f" | dirs={meta.dir_count} | skipped={len(meta.skipped)}"
+        f" | walk_s={meta.walk_s:.3f}"
+    )
     if _set_meta:
         _set_meta(
             file_count=meta.file_count,
