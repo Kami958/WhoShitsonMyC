@@ -105,6 +105,233 @@ def test_decode_runlist_simple():
     assert runs == [(4, 4096)]
 
 
+def _resident_mft_attr(type_code: int, value: bytes) -> bytes:
+    """构造解析布局用的驻留属性。"""
+    alen = 0x18 + len(value)
+    if alen % 8:
+        alen += 8 - (alen % 8)
+    attr = bytearray(alen)
+    struct.pack_into("<I", attr, 0x00, type_code)
+    struct.pack_into("<I", attr, 0x04, alen)
+    struct.pack_into("<I", attr, 0x10, len(value))
+    struct.pack_into("<H", attr, 0x14, 0x18)
+    attr[0x18 : 0x18 + len(value)] = value
+    return bytes(attr)
+
+
+def _mft_attribute_list_entry(
+    *,
+    lowest_vcn: int,
+    record_number: int,
+    sequence: int = 1,
+    instance: int = 0,
+    length: int | None = None,
+) -> bytes:
+    """构造一个未命名 `$DATA` 的 ATTRIBUTE_LIST entry。"""
+    entry_len = 0x20 if length is None else length
+    entry = bytearray(entry_len)
+    struct.pack_into("<I", entry, 0x00, 0x80)
+    struct.pack_into("<H", entry, 0x04, entry_len)
+    struct.pack_into("<Q", entry, 0x08, lowest_vcn)
+    ref = (record_number & 0x0000FFFFFFFFFFFF) | ((sequence & 0xFFFF) << 48)
+    struct.pack_into("<Q", entry, 0x10, ref)
+    struct.pack_into("<H", entry, 0x18, instance)
+    return bytes(entry)
+
+
+def _mft_data_attr(
+    *, lowest_vcn: int, runlist: bytes, cluster_count: int
+) -> bytes:
+    """构造带最低/最高 VCN 的 `$MFT` `$DATA` 属性。"""
+    attr = bytearray(
+        _data_attr(
+            0,
+            non_resident=True,
+            alloc=cluster_count * 4096,
+            real=cluster_count * 4096,
+            lowest_vcn=lowest_vcn,
+            runs=runlist,
+        )
+    )
+    struct.pack_into("<q", attr, 0x18, lowest_vcn + cluster_count - 1)
+    return bytes(attr)
+
+
+def _mft_metadata_record(
+    number: int, attrs: list[bytes], *, sequence: int = 1, rec_size: int = 1024
+) -> bytes:
+    """构造仅包含解析布局所需字段的 FILE 记录。"""
+    record = bytearray(rec_size)
+    record[0:4] = b"FILE"
+    struct.pack_into("<H", record, 0x10, sequence)
+    struct.pack_into("<H", record, 0x14, 0x38)
+    struct.pack_into("<H", record, 0x16, 0x0001)
+    struct.pack_into("<I", record, 0x2C, number)
+    off = 0x38
+    for attr in attrs:
+        record[off : off + len(attr)] = attr
+        off += len(attr)
+    struct.pack_into("<I", record, off, 0xFFFFFFFF)
+    return bytes(record)
+
+
+class _FakeMftVolume:
+    def __init__(self, physical: bytes, base_offset: int) -> None:
+        self.physical = physical
+        self.base_offset = base_offset
+
+    def read(self, offset: int, size: int) -> bytes:
+        start = offset - self.base_offset
+        end = start + size
+        if start < 0 or end > len(self.physical):
+            raise AssertionError(f"unexpected fake volume read: {offset}+{size}")
+        return self.physical[start:end]
+
+
+def _split_mft_layout_fixture(*, extension_vcn: int = 2, extension_record: int = 1):
+    from core.mft.volume import BootInfo
+
+    cluster_size = 4096
+    base_lcn = 100
+    base_runs = bytes([0x11, 0x02, 0x64, 0x00])
+    extension_runs = bytes([0x21, 0x03, 0xC8, 0x00, 0x00])
+    base_data = _mft_data_attr(
+        lowest_vcn=0, runlist=base_runs, cluster_count=2
+    )
+    extension_data = _mft_data_attr(
+        lowest_vcn=extension_vcn,
+        runlist=extension_runs,
+        cluster_count=3,
+    )
+    entries = b"".join(
+        [
+            _mft_attribute_list_entry(
+                lowest_vcn=extension_vcn,
+                record_number=extension_record,
+                sequence=7,
+            ),
+            _mft_attribute_list_entry(
+                lowest_vcn=0,
+                record_number=0,
+                sequence=1,
+            ),
+        ]
+    )
+    rec0 = _mft_metadata_record(
+        0,
+        [base_data, _resident_mft_attr(0x20, entries)],
+        sequence=1,
+    )
+    rec1 = _mft_metadata_record(extension_record, [extension_data], sequence=7)
+    physical = bytearray(cluster_size * 2)
+    physical[0 : len(rec0)] = rec0
+    physical[1024 : 1024 + len(rec1)] = rec1
+    handle = _FakeMftVolume(bytes(physical), base_lcn * cluster_size)
+    boot = BootInfo(
+        bytes_per_sector=512,
+        sectors_per_cluster=8,
+        cluster_size=cluster_size,
+        mft_lcn=base_lcn,
+        record_size=1024,
+    )
+    return handle, boot, rec0
+
+
+def test_resolve_mft_layout_reads_attribute_list_extents(monkeypatch):
+    """`$MFT` 的 `$DATA` 拆在扩展记录时合并出完整 runlist。"""
+    from core.mft import volume
+
+    handle, boot, rec0 = _split_mft_layout_fixture()
+    monkeypatch.setattr(
+        volume,
+        "read_at_into",
+        lambda _handle, offset, dest, dest_off, size: dest.__setitem__(
+            slice(dest_off, dest_off + size), handle.read(offset, size)
+        ),
+    )
+    monkeypatch.setattr(
+        volume, "read_at", lambda _handle, offset, size: handle.read(offset, size)
+    )
+
+    runs, usable, rec_size, bitmap = volume.resolve_mft_layout_with_bitmap(
+        handle, boot
+    )
+
+    assert runs == [(100, 2 * 4096), (200, 3 * 4096)]
+    assert usable == 5 * 4096
+    assert rec_size == 1024
+    assert bitmap is None
+    assert rec0[0:4] == b"FILE"
+
+
+def test_resolve_mft_layout_without_attribute_list_keeps_base_runlist():
+    """没有属性列表时继续沿用单记录 `$MFT` runlist。"""
+    from core.mft import volume
+
+    _handle, boot, rec0 = _split_mft_layout_fixture()
+    base_data = _mft_data_attr(
+        lowest_vcn=0,
+        runlist=bytes([0x11, 0x02, 0x64, 0x00]),
+        cluster_count=2,
+    )
+    rec0_without_list = _mft_metadata_record(0, [base_data])
+
+    assert volume._resolve_mft_runs_with_attribute_list(
+        _handle, boot, rec0_without_list
+    ) == [(100, 2 * 4096)]
+
+
+def test_attribute_list_rejects_vcn_gap(monkeypatch):
+    """属性列表存在 VCN 缺口时不能静默截断扫描。"""
+    from core.mft import volume
+
+    handle, boot, _rec0 = _split_mft_layout_fixture(extension_vcn=3)
+    monkeypatch.setattr(
+        volume,
+        "read_at_into",
+        lambda _handle, offset, dest, dest_off, size: dest.__setitem__(
+            slice(dest_off, dest_off + size), handle.read(offset, size)
+        ),
+    )
+    monkeypatch.setattr(
+        volume, "read_at", lambda _handle, offset, size: handle.read(offset, size)
+    )
+
+    with pytest.raises(volume.MftIoError, match="VCN"):
+        volume.resolve_mft_layout_with_bitmap(handle, boot)
+
+
+def test_attribute_list_rejects_unreadable_extension_reference(monkeypatch):
+    """扩展记录不在已知引导 runlist 内时必须失败。"""
+    from core.mft import volume
+
+    handle, boot, _rec0 = _split_mft_layout_fixture(extension_record=99)
+    monkeypatch.setattr(
+        volume,
+        "read_at_into",
+        lambda _handle, offset, dest, dest_off, size: dest.__setitem__(
+            slice(dest_off, dest_off + size), handle.read(offset, size)
+        ),
+    )
+    monkeypatch.setattr(
+        volume, "read_at", lambda _handle, offset, size: handle.read(offset, size)
+    )
+
+    with pytest.raises(volume.MftIoError, match="extension record"):
+        volume.resolve_mft_layout_with_bitmap(handle, boot)
+
+
+def test_attribute_list_rejects_malformed_entry():
+    """属性列表 entry 长度小于固定头时必须拒绝。"""
+    from core.mft import volume
+
+    malformed = bytearray(0x20)
+    struct.pack_into("<I", malformed, 0x00, 0x80)
+    struct.pack_into("<H", malformed, 0x04, 0x18)
+    with pytest.raises(volume.MftIoError, match="ATTRIBUTE_LIST"):
+        volume._parse_attribute_list_entries(bytes(malformed))
+
+
 def test_parse_boot_rejects_non_ntfs():
     boot = bytearray(512)
     boot[3:11] = b"FAT32   "

@@ -101,6 +101,30 @@ class BootInfo:
     record_size: int  # 通常 1024
 
 
+@dataclass(frozen=True, slots=True)
+class _MftAttributeListEntry:
+    """`$ATTRIBUTE_LIST` 中定位一个属性 extent 的条目。"""
+
+    type_code: int
+    name: str
+    lowest_vcn: int
+    record_number: int
+    sequence: int
+    instance: int
+
+
+@dataclass(frozen=True, slots=True)
+class _NonResidentAttribute:
+    """解析 `$MFT` extent 时需要的非驻留属性头字段。"""
+
+    type_code: int
+    name: str
+    lowest_vcn: int
+    highest_vcn: int
+    instance: int
+    runlist: bytes
+
+
 def is_ntfs_volume(drive_root: str) -> bool:
     """``drive_root`` 形如 ``C:\\``。"""
     root = drive_root
@@ -288,6 +312,45 @@ def decode_runlist(data: bytes, cluster_size: int) -> list[tuple[int, int]]:
     return runs
 
 
+def _decode_runlist_strict(data: bytes, cluster_size: int) -> list[tuple[int, int]]:
+    """严格解码一个 mapping-pairs 数组，元数据损坏时抛出 ``MftIoError``。"""
+    if cluster_size <= 0:
+        raise MftIoError("invalid cluster size in runlist")
+    runs: list[tuple[int, int]] = []
+    i = 0
+    prev_lcn = 0
+    terminated = False
+    while i < len(data):
+        header = data[i]
+        i += 1
+        if header == 0:
+            terminated = True
+            break
+        len_size = header & 0x0F
+        off_size = header >> 4
+        if len_size == 0 or len_size > 8 or off_size > 8:
+            raise MftIoError("invalid MFT runlist header")
+        if i + len_size + off_size > len(data):
+            raise MftIoError("truncated MFT runlist")
+        run_len = int.from_bytes(data[i : i + len_size], "little")
+        i += len_size
+        if run_len <= 0:
+            raise MftIoError("invalid MFT runlist length")
+        if off_size == 0:
+            lcn = -1
+        else:
+            off = int.from_bytes(data[i : i + off_size], "little", signed=True)
+            i += off_size
+            prev_lcn += off
+            if prev_lcn < 0:
+                raise MftIoError("invalid MFT runlist LCN")
+            lcn = prev_lcn
+        runs.append((lcn, run_len * cluster_size))
+    if not terminated or not runs:
+        raise MftIoError("MFT runlist terminator or data missing")
+    return runs
+
+
 def apply_usa(
     record: bytearray | memoryview,
     bytes_per_sector: int,
@@ -332,6 +395,322 @@ def _find_nonresident_data_runs(record: bytes, cluster_size: int) -> list[tuple[
         if attr.non_resident and attr.runlist is not None:
             return decode_runlist(attr.runlist, cluster_size)
     return None
+
+
+def _parse_attribute_list_entries(data: bytes) -> list[_MftAttributeListEntry]:
+    """解析 `$ATTRIBUTE_LIST` 值中的 8 字节对齐条目。"""
+    entries: list[_MftAttributeListEntry] = []
+    off = 0
+    n = len(data)
+    while off < n:
+        # 驻留属性值通常会带尾部零填充。属性列表本身没有终止条目，
+        # 只有剩余区域全为零时才能把它视作填充。
+        if data[off] == 0 and not any(data[off:]):
+            break
+        if off + 0x1A > n:
+            raise MftIoError("truncated ATTRIBUTE_LIST entry")
+        type_code = struct.unpack_from("<I", data, off)[0]
+        entry_len = struct.unpack_from("<H", data, off + 0x04)[0]
+        name_len = data[off + 0x06]
+        name_off = data[off + 0x07]
+        if (
+            entry_len < 0x1A
+            or entry_len % 8
+            or off + entry_len > n
+            or type_code in (0, 0xFFFFFFFF)
+        ):
+            raise MftIoError("invalid ATTRIBUTE_LIST entry")
+        if name_len:
+            name_end = name_off + name_len * 2
+            if name_off < 0x1A or name_end > entry_len:
+                raise MftIoError("invalid ATTRIBUTE_LIST entry name")
+            try:
+                name = data[off + name_off : off + name_end].decode("utf-16-le")
+            except UnicodeDecodeError as exc:
+                raise MftIoError("invalid ATTRIBUTE_LIST entry name") from exc
+        else:
+            name = ""
+        lowest_vcn = struct.unpack_from("<q", data, off + 0x08)[0]
+        if lowest_vcn < 0:
+            raise MftIoError("invalid ATTRIBUTE_LIST lowest VCN")
+        reference = struct.unpack_from("<Q", data, off + 0x10)[0]
+        entries.append(
+            _MftAttributeListEntry(
+                type_code=type_code,
+                name=name,
+                lowest_vcn=lowest_vcn,
+                record_number=reference & 0x0000FFFFFFFFFFFF,
+                sequence=(reference >> 48) & 0xFFFF,
+                instance=struct.unpack_from("<H", data, off + 0x18)[0],
+            )
+        )
+        off += entry_len
+    if not entries:
+        raise MftIoError("empty ATTRIBUTE_LIST")
+    return entries
+
+
+def _iter_nonresident_attributes(record: bytes):
+    """按原始属性头读取非驻留属性的 extent 元数据。"""
+    mv = memoryview(record)
+    n = len(mv)
+    if n < 0x18 or mv[0:4] != b"FILE":
+        raise MftIoError("invalid MFT extension record")
+    off = struct.unpack_from("<H", mv, 0x14)[0]
+    while off + 8 <= n:
+        type_code = struct.unpack_from("<I", mv, off)[0]
+        if type_code == 0xFFFFFFFF:
+            return
+        attr_len = struct.unpack_from("<I", mv, off + 0x04)[0]
+        if attr_len < 8 or off + attr_len > n:
+            raise MftIoError("invalid MFT attribute length")
+        non_resident = mv[off + 0x08]
+        if non_resident:
+            if attr_len < 0x40:
+                raise MftIoError("invalid non-resident MFT attribute")
+            name_len = mv[off + 0x09]
+            name_off = struct.unpack_from("<H", mv, off + 0x0A)[0]
+            if name_len:
+                name_end = name_off + name_len * 2
+                if name_off < 0x40 or name_end > attr_len:
+                    raise MftIoError("invalid MFT attribute name")
+                try:
+                    name = bytes(
+                        mv[off + name_off : off + name_end]
+                    ).decode("utf-16-le")
+                except UnicodeDecodeError as exc:
+                    raise MftIoError("invalid MFT attribute name") from exc
+            else:
+                name = ""
+            run_off = struct.unpack_from("<H", mv, off + 0x20)[0]
+            if run_off < 0x40 or run_off >= attr_len:
+                raise MftIoError("invalid MFT mapping-pairs offset")
+            yield _NonResidentAttribute(
+                type_code=type_code,
+                name=name,
+                lowest_vcn=struct.unpack_from("<q", mv, off + 0x10)[0],
+                highest_vcn=struct.unpack_from("<q", mv, off + 0x18)[0],
+                instance=struct.unpack_from("<H", mv, off + 0x0E)[0],
+                runlist=bytes(mv[off + run_off : off + attr_len]),
+            )
+        off += attr_len
+    raise MftIoError("MFT attribute terminator missing")
+
+
+def _read_runlist_value(
+    handle: wintypes.HANDLE,
+    boot: BootInfo,
+    runs: list[tuple[int, int]],
+    size: int,
+) -> bytes:
+    """按 runlist 读取一个非驻留属性值，稀疏段保持为零。"""
+    if size < 0:
+        raise MftIoError("invalid non-resident attribute size")
+    if size == 0:
+        return b""
+    value = bytearray(size)
+    value_off = 0
+    bps = max(1, boot.bytes_per_sector)
+    for lcn, length in runs:
+        if value_off >= size:
+            break
+        if length <= 0:
+            raise MftIoError("invalid non-resident attribute run length")
+        take = min(length, size - value_off)
+        if lcn >= 0:
+            read_len = ((take + bps - 1) // bps) * bps
+            if read_len > length:
+                read_len = length
+            if read_len < take:
+                raise MftIoError("non-resident attribute run is too short")
+            raw = read_at(handle, lcn * boot.cluster_size, read_len)
+            if len(raw) < take:
+                raise MftIoError("short non-resident attribute read")
+            value[value_off : value_off + take] = raw[:take]
+        value_off += take
+    if value_off < size:
+        raise MftIoError("non-resident attribute runlist is too short")
+    return bytes(value)
+
+
+def _read_mft_stream_range(
+    handle: wintypes.HANDLE,
+    boot: BootInfo,
+    runs: list[tuple[int, int]],
+    stream_offset: int,
+    size: int,
+) -> bytes:
+    """从已知的 MFT stream 前段读取一个逻辑范围。"""
+    if stream_offset < 0 or size <= 0:
+        raise MftIoError("invalid MFT stream range")
+    out = bytearray(size)
+    logical_pos = stream_offset
+    out_off = 0
+    remaining = size
+    for lcn, length in runs:
+        if length <= 0:
+            continue
+        if logical_pos >= length:
+            logical_pos -= length
+            continue
+        take = min(remaining, length - logical_pos)
+        if lcn < 0:
+            raise MftIoError("MFT extension record is in a sparse run")
+        raw = read_at(
+            handle,
+            lcn * boot.cluster_size + logical_pos,
+            take,
+        )
+        if len(raw) != take:
+            raise MftIoError("short MFT extension record read")
+        out[out_off : out_off + take] = raw
+        out_off += take
+        remaining -= take
+        logical_pos = 0
+        if remaining == 0:
+            return bytes(out)
+    raise MftIoError("MFT extension record is outside the known runlist")
+
+
+def _read_mft_extension_record(
+    handle: wintypes.HANDLE,
+    boot: BootInfo,
+    bootstrap_runs: list[tuple[int, int]],
+    record_number: int,
+    sequence: int,
+) -> bytes:
+    """读取属性列表引用的扩展记录并校验记录身份。"""
+    if record_number < 0:
+        raise MftIoError("invalid MFT extension record number")
+    try:
+        record = bytearray(
+            _read_mft_stream_range(
+                handle,
+                boot,
+                bootstrap_runs,
+                record_number * boot.record_size,
+                boot.record_size,
+            )
+        )
+    except MftIoError as exc:
+        raise MftIoError(
+            f"cannot read MFT extension record #{record_number}"
+        ) from exc
+    apply_usa(record, boot.bytes_per_sector)
+    if record[0:4] != b"FILE":
+        raise MftIoError(f"MFT extension record #{record_number} is not FILE")
+    actual_number = struct.unpack_from("<I", record, 0x2C)[0]
+    if actual_number != record_number:
+        raise MftIoError(
+            f"MFT extension record number mismatch: wanted {record_number}, "
+            f"got {actual_number}"
+        )
+    if sequence and struct.unpack_from("<H", record, 0x10)[0] != sequence:
+        raise MftIoError(f"MFT extension record #{record_number} sequence mismatch")
+    if not (struct.unpack_from("<H", record, 0x16)[0] & 0x0001):
+        raise MftIoError(f"MFT extension record #{record_number} is not in use")
+    return bytes(record)
+
+
+def _find_mft_data_extent(
+    record: bytes,
+    entry: _MftAttributeListEntry,
+    cluster_size: int,
+) -> list[tuple[int, int]]:
+    """从属性列表指定的记录中取出一个 `$MFT` `$DATA` extent。"""
+    for attr in _iter_nonresident_attributes(record):
+        if attr.type_code != 0x80 or attr.name:
+            continue
+        if attr.lowest_vcn != entry.lowest_vcn:
+            continue
+        if entry.lowest_vcn == 0 and entry.instance and attr.instance != entry.instance:
+            continue
+        runs = _decode_runlist_strict(attr.runlist, cluster_size)
+        cluster_count = 0
+        for _lcn, length in runs:
+            if length % cluster_size:
+                raise MftIoError("MFT runlist is not cluster aligned")
+            cluster_count += length // cluster_size
+        if cluster_count <= 0:
+            raise MftIoError("empty MFT data extent")
+        expected_highest = entry.lowest_vcn + cluster_count - 1
+        if attr.highest_vcn != expected_highest:
+            raise MftIoError("MFT data extent VCN range mismatch")
+        return runs
+    raise MftIoError(
+        f"MFT DATA extent at VCN {entry.lowest_vcn} not found"
+    )
+
+
+def _read_attribute_list_value(
+    handle: wintypes.HANDLE, boot: BootInfo, record: bytes
+) -> bytes | None:
+    """读取记录中的未命名 `$ATTRIBUTE_LIST` 值。"""
+    from .parse import iter_attributes
+
+    for attr in iter_attributes(record):
+        if attr.type_code != 0x20 or attr.name:
+            continue
+        if not attr.non_resident:
+            if attr.content is None:
+                raise MftIoError("$MFT ATTRIBUTE_LIST value not found")
+            return bytes(attr.content)
+        if not attr.runlist:
+            raise MftIoError("$MFT ATTRIBUTE_LIST runlist not found")
+        runs = _decode_runlist_strict(attr.runlist, boot.cluster_size)
+        return _read_runlist_value(handle, boot, runs, attr.real_size)
+    return None
+
+
+def _resolve_mft_runs_with_attribute_list(
+    handle: wintypes.HANDLE, boot: BootInfo, record0: bytes
+) -> list[tuple[int, int]] | None:
+    """解析记录 0 的 `$ATTRIBUTE_LIST`，合并完整 `$MFT` `$DATA` runlist。"""
+    list_value = _read_attribute_list_value(handle, boot, record0)
+    if list_value is None:
+        return _find_nonresident_data_runs(record0, boot.cluster_size)
+
+    entries = [
+        entry
+        for entry in _parse_attribute_list_entries(list_value)
+        if entry.type_code == 0x80 and not entry.name
+    ]
+    if not entries:
+        raise MftIoError("$MFT DATA entries missing from ATTRIBUTE_LIST")
+    entries.sort(key=lambda entry: entry.lowest_vcn)
+    if entries[0].lowest_vcn != 0 or entries[0].record_number != 0:
+        raise MftIoError("$MFT ATTRIBUTE_LIST has no base DATA extent")
+    if any(
+        left.lowest_vcn == right.lowest_vcn
+        for left, right in zip(entries, entries[1:])
+    ):
+        raise MftIoError("duplicate MFT DATA extent VCN")
+
+    bootstrap_runs = _find_mft_data_extent(record0, entries[0], boot.cluster_size)
+    merged: list[tuple[int, int]] = []
+    next_vcn = 0
+    for entry in entries:
+        if entry.lowest_vcn != next_vcn:
+            raise MftIoError(
+                f"MFT DATA extent VCN gap at {next_vcn}, "
+                f"got {entry.lowest_vcn}"
+            )
+        if entry.record_number == 0:
+            extent_record = record0
+        else:
+            extent_record = _read_mft_extension_record(
+                handle,
+                boot,
+                bootstrap_runs,
+                entry.record_number,
+                entry.sequence,
+            )
+        extent_runs = _find_mft_data_extent(
+            extent_record, entry, boot.cluster_size
+        )
+        merged.extend(extent_runs)
+        next_vcn += sum(length // boot.cluster_size for _lcn, length in extent_runs)
+    return merged
 
 
 def _plan_read_jobs(
@@ -637,17 +1016,6 @@ def read_segments_overlapped(
         raise
 
 
-def _has_attribute_list(record: bytes) -> bool:
-    """基记录里是否带属性列表。
-
-    $MFT 的运行表可能分散在扩展记录里，本实现只读基记录；带属性列表时
-    继续解析会静默丢掉后面的记录，必须交给调用方回退到目录遍历。
-    """
-    from .parse import iter_attributes
-
-    return any(attr.type_code == 0x20 for attr in iter_attributes(record))
-
-
 def _read_mft_bitmap_from_record0(
     handle: wintypes.HANDLE,
     boot: BootInfo,
@@ -778,9 +1146,7 @@ def resolve_mft_layout_with_bitmap(
     if first[0:4] != b"FILE":
         raise MftIoError("MFT record 0 magic is not FILE")
     rec0_bytes = bytes(first)
-    if _has_attribute_list(rec0_bytes):
-        raise MftIoError("$MFT uses ATTRIBUTE_LIST; runlist may be split")
-    runs = _find_nonresident_data_runs(rec0_bytes, boot.cluster_size)
+    runs = _resolve_mft_runs_with_attribute_list(handle, boot, rec0_bytes)
     if not runs:
         raise MftIoError("$MFT DATA runlist not found")
     total_est = sum(length for _lcn, length in runs if length > 0)
