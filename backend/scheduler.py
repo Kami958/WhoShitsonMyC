@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +29,66 @@ from .protocol import (
 
 # 交互式等待确认默认超时（秒）：无活跃界面或无人应答时的安全中止兜底
 DEFAULT_ASK_TIMEOUT_S = 180.0
+
+# 路径范围判断使用一个保守的全局哨兵。范围未知时必须继续互斥，
+# 只有调用方明确给出且互不包含的路径范围才允许读操作穿透长任务。
+_GLOBAL_SCOPE = "*"
+ScopeResolver = Callable[[dict[str, Any]], Iterable[str] | None]
+
+
+def _normalize_scope_path(raw: Any) -> str | None:
+    """把一个范围值归一为可比较的绝对路径。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text == _GLOBAL_SCOPE:
+        return _GLOBAL_SCOPE
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(text)))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _resolve_scope(resolver: ScopeResolver | None, args: dict[str, Any]) -> tuple[str, ...]:
+    """解析任务或请求范围，无法确定时返回全局范围。"""
+    if resolver is None:
+        return (_GLOBAL_SCOPE,)
+    try:
+        raw_values = resolver(dict(args))
+    except Exception:  # noqa: BLE001 - 范围判断失败必须保持安全互斥
+        return (_GLOBAL_SCOPE,)
+    if isinstance(raw_values, (str, bytes)):
+        raw_values = [raw_values]
+    if raw_values is None:
+        return (_GLOBAL_SCOPE,)
+    values: list[str] = []
+    try:
+        for raw in raw_values:
+            value = _normalize_scope_path(raw)
+            if value == _GLOBAL_SCOPE:
+                return (_GLOBAL_SCOPE,)
+            if value and value not in values:
+                values.append(value)
+    except Exception:  # noqa: BLE001 - malformed scope must stay conservative
+        return (_GLOBAL_SCOPE,)
+    return tuple(values) if values else (_GLOBAL_SCOPE,)
+
+
+def _scopes_overlap(left: Iterable[str], right: Iterable[str]) -> bool:
+    """判断两个路径范围是否相交，父目录和子目录视为相交。"""
+    left_values = tuple(left)
+    right_values = tuple(right)
+    if not left_values or not right_values:
+        return True
+    if _GLOBAL_SCOPE in left_values or _GLOBAL_SCOPE in right_values:
+        return True
+    for lhs in left_values:
+        for rhs in right_values:
+            if lhs == rhs:
+                return True
+            if lhs.startswith(rhs + os.sep) or rhs.startswith(lhs + os.sep):
+                return True
+    return False
 
 
 @dataclass
@@ -69,6 +130,7 @@ class ActiveTask:
     cancel_event: threading.Event
     started_at: float
     progress: dict[str, Any] = field(default_factory=dict)
+    scope: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +141,7 @@ class ActiveTask:
             "state": self.state,
             "started_at": self.started_at,
             "progress": dict(self.progress),
+            "scope": list(self.scope),
         }
 
 
@@ -176,6 +239,8 @@ class _ActionSpec:
     task_kind: str = ""
     allow_while_busy: bool = False
     precheck: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    scope_resolver: ScopeResolver | None = None
+    busy_scope_resolver: ScopeResolver | None = None
 
 
 class BackendScheduler:
@@ -211,6 +276,8 @@ class BackendScheduler:
         task_kind: str = "",
         allow_while_busy: bool = False,
         precheck: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        scope_resolver: ScopeResolver | None = None,
+        busy_scope_resolver: ScopeResolver | None = None,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"invalid action mode: {mode}")
@@ -224,6 +291,8 @@ class BackendScheduler:
             task_kind=task_kind or key,
             allow_while_busy=bool(allow_while_busy),
             precheck=precheck,
+            scope_resolver=scope_resolver,
+            busy_scope_resolver=busy_scope_resolver,
         )
 
     def set_serial_interrupt(self, fn: Callable[[], None] | None) -> None:
@@ -324,9 +393,8 @@ class BackendScheduler:
     ) -> dict[str, Any]:
         with self._biz_lock:
             with self._state_lock:
-                if self._active_task is not None and (
-                    not spec.allow_while_busy
-                    or self._active_task.kind == "settings_migrate"
+                if self._active_task is not None and not self._serial_allowed_while_busy(
+                    spec, args, self._active_task
                 ):
                     with i18n.lang_scope(req_lang):
                         return self._busy_error(self._active_task)
@@ -396,6 +464,7 @@ class BackendScheduler:
                     state="running",
                     cancel_event=threading.Event(),
                     started_at=time.time(),
+                    scope=_resolve_scope(spec.scope_resolver, task_args),
                 )
                 self._active_task = task
 
@@ -474,6 +543,23 @@ class BackendScheduler:
                 details={k: v for k, v in res.items() if k not in ("error", "code")},
             )
         return ok_envelope(res)
+
+    def _serial_allowed_while_busy(
+        self,
+        spec: _ActionSpec,
+        args: dict[str, Any],
+        active: ActiveTask,
+    ) -> bool:
+        """判断串行动作能否在无交集的长任务期间执行。"""
+        if spec.allow_while_busy and active.kind != "settings_migrate":
+            return True
+        # 设置迁移会改变快照目录和应用数据根，范围无法安全拆分。
+        if active.kind == "settings_migrate":
+            return False
+        if spec.busy_scope_resolver is None:
+            return False
+        requested = _resolve_scope(spec.busy_scope_resolver, args)
+        return not _scopes_overlap(active.scope or (_GLOBAL_SCOPE,), requested)
 
     def _update_task_progress(self, task_id: str, progress: dict[str, Any]) -> None:
         with self._state_lock:

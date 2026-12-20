@@ -1114,6 +1114,94 @@ class BackendService:
                     self._close_diff_unlocked()
                     return
 
+    @staticmethod
+    def _scope_values(*values: Any) -> list[str] | None:
+        """收集任务涉及的路径范围，无法确定时交给调度器按全局范围处理。"""
+        out: list[str] = []
+        for raw in values:
+            if isinstance(raw, (list, tuple, set)):
+                candidates = raw
+            else:
+                candidates = (raw,)
+            for value in candidates:
+                text = str(value or "").strip()
+                if text and text not in out:
+                    out.append(text)
+        return out or None
+
+    def _task_scope_root(self, args: dict[str, Any]) -> list[str] | None:
+        return self._scope_values(args.get("root"))
+
+    def _task_scope_delete(self, args: dict[str, Any]) -> list[str] | None:
+        # 批量删除的 root 是统一安全边界。即使目标只有其中一项，扫描/查看同一根时
+        # 仍需保守互斥，避免快照或目录树在修改过程中被读取。
+        return self._scope_values(args.get("root"))
+
+    def _task_scope_migrate(self, args: dict[str, Any]) -> list[str] | None:
+        return self._scope_values(
+            args.get("_pre_src"),
+            args.get("_pre_dst"),
+            args.get("_pre_target"),
+            args.get("source"),
+            args.get("dest"),
+            args.get("link"),
+        )
+
+    def _task_scope_link_find(self, args: dict[str, Any]) -> list[str] | None:
+        prepared = args.get("_prepared_lf")
+        target = prepared.get("target") if isinstance(prepared, dict) else None
+        mode = str(
+            (prepared or {}).get("mode") if isinstance(prepared, dict) else args.get("mode") or "scan"
+        ).strip().lower()
+        values: list[str] = []
+        if target:
+            values.append(str(target))
+        if mode == "snapshot":
+            snapshot = str(
+                (prepared or {}).get("snapshot")
+                if isinstance(prepared, dict)
+                else args.get("snapshot") or ""
+            ).strip()
+            if snapshot:
+                try:
+                    root = str(store.snapshot_info(snapshot).root or "").strip()
+                except Exception:  # noqa: BLE001
+                    return None
+                if root:
+                    values.append(root)
+        else:
+            drives = (
+                (prepared or {}).get("drives")
+                if isinstance(prepared, dict)
+                else args.get("drives")
+            )
+            if isinstance(drives, (list, tuple, set)):
+                values.extend(str(d) for d in drives if str(d or "").strip())
+        return self._scope_values(values)
+
+    def _compare_busy_scope(self, args: dict[str, Any]) -> list[str] | None:
+        """解析 compare 请求对应的快照扫描根，用于与活跃任务做交集判断。"""
+        roots: list[str] = []
+        direct_root = str(args.get("root") or "").strip()
+        if direct_root:
+            roots.append(direct_root)
+        for key in ("old_path", "new_path"):
+            raw = str(args.get(key) or "").strip()
+            if not raw:
+                continue
+            try:
+                root = str(store.snapshot_info(raw).root or "").strip()
+            except Exception:  # noqa: BLE001
+                return None
+            if root:
+                roots.append(root)
+        if roots:
+            return self._scope_values(roots)
+        with self._diff_lock:
+            active = self._active_compare_info_unlocked()
+        root = str((active or {}).get("root") or "").strip()
+        return [root] if root else None
+
     def _session_key(self, old_path: str, new_path: str) -> tuple[str, str, str]:
         try:
             basis = store.get_size_source()
@@ -1245,12 +1333,37 @@ class BackendService:
         r("settings.reset", MODE_SERIAL, self._act_reset_settings)
         r("settings.apply", MODE_SERIAL, self._act_apply_settings_router, allow_while_busy=True)
 
-        r("compare.open", MODE_SERIAL, self._act_compare_open)
-        r("compare.children", MODE_SERIAL, self._act_compare_children)
-        r("compare.search", MODE_SERIAL, self._act_compare_search)
-        r("compare.close", MODE_SERIAL, self._act_compare_close)
-        r("compare.start_preheat", MODE_SERIAL, self._act_compare_start_preheat)
-        r("compare.delete_path", MODE_SERIAL, self._act_compare_delete_path)
+        r(
+            "compare.open",
+            MODE_SERIAL,
+            self._act_compare_open,
+            busy_scope_resolver=self._compare_busy_scope,
+        )
+        r(
+            "compare.children",
+            MODE_SERIAL,
+            self._act_compare_children,
+            busy_scope_resolver=self._compare_busy_scope,
+        )
+        r(
+            "compare.search",
+            MODE_SERIAL,
+            self._act_compare_search,
+            busy_scope_resolver=self._compare_busy_scope,
+        )
+        r("compare.close", MODE_SERIAL, self._act_compare_close, allow_while_busy=True)
+        r(
+            "compare.start_preheat",
+            MODE_SERIAL,
+            self._act_compare_start_preheat,
+            busy_scope_resolver=self._compare_busy_scope,
+        )
+        r(
+            "compare.delete_path",
+            MODE_SERIAL,
+            self._act_compare_delete_path,
+            busy_scope_resolver=self._compare_busy_scope,
+        )
         r("delete.clear_history", MODE_SERIAL, self._act_clear_delete_history)
 
         r("migrate.delete_link", MODE_SERIAL, self._act_delete_link)
@@ -1276,14 +1389,62 @@ class BackendService:
         r("dirwatch.events_clear", MODE_SERIAL, self._act_dirwatch_events_clear, allow_while_busy=True)
 
         # 3) 长任务模式（独占唯一活跃任务槽，后台执行并广播 SSE）
-        r("scan.start", MODE_LONG_TASK, self._task_scan, task_kind="scan", precheck=self._precheck_scan)
+        r(
+            "scan.start",
+            MODE_LONG_TASK,
+            self._task_scan,
+            task_kind="scan",
+            precheck=self._precheck_scan,
+            scope_resolver=self._task_scope_root,
+        )
         r("settings.apply_migrate", MODE_LONG_TASK, self._task_apply_settings_migrate, task_kind="settings_migrate")
-        r("delete.start_batch", MODE_LONG_TASK, self._task_delete_batch, task_kind="delete_batch", precheck=self._precheck_delete_batch)
-        r("migrate.start", MODE_LONG_TASK, self._task_dir_migrate, task_kind="dir_migrate", precheck=self._precheck_dir_migrate)
-        r("migrate.remigrate", MODE_LONG_TASK, self._task_dir_remigrate, task_kind="dir_remigrate", precheck=self._precheck_dir_remigrate)
-        r("migrate.restore", MODE_LONG_TASK, self._task_dir_restore, task_kind="dir_restore", precheck=self._precheck_dir_restore)
-        r("linkfind.start", MODE_LONG_TASK, self._task_link_find, task_kind="link_find", precheck=self._precheck_link_find)
-        r("perf.start", MODE_LONG_TASK, self._task_perf_probe, task_kind="perf_test")
+        r(
+            "delete.start_batch",
+            MODE_LONG_TASK,
+            self._task_delete_batch,
+            task_kind="delete_batch",
+            precheck=self._precheck_delete_batch,
+            scope_resolver=self._task_scope_delete,
+        )
+        r(
+            "migrate.start",
+            MODE_LONG_TASK,
+            self._task_dir_migrate,
+            task_kind="dir_migrate",
+            precheck=self._precheck_dir_migrate,
+            scope_resolver=self._task_scope_migrate,
+        )
+        r(
+            "migrate.remigrate",
+            MODE_LONG_TASK,
+            self._task_dir_remigrate,
+            task_kind="dir_remigrate",
+            precheck=self._precheck_dir_remigrate,
+            scope_resolver=self._task_scope_migrate,
+        )
+        r(
+            "migrate.restore",
+            MODE_LONG_TASK,
+            self._task_dir_restore,
+            task_kind="dir_restore",
+            precheck=self._precheck_dir_restore,
+            scope_resolver=self._task_scope_migrate,
+        )
+        r(
+            "linkfind.start",
+            MODE_LONG_TASK,
+            self._task_link_find,
+            task_kind="link_find",
+            precheck=self._precheck_link_find,
+            scope_resolver=self._task_scope_link_find,
+        )
+        r(
+            "perf.start",
+            MODE_LONG_TASK,
+            self._task_perf_probe,
+            task_kind="perf_test",
+            scope_resolver=self._task_scope_root,
+        )
 
     # ---- 直通实现 ---------------------------------------------------------
 
@@ -3183,7 +3344,7 @@ class BackendService:
             return {"error": winmsgs._migrate_error_message(exc.message), "code": code}
         if not space_ok:
             return {"error": winmsgs._migrate_error_message("not_enough_space"), "code": "not_enough_space"}
-        return {"_pre_link": src_link, "_pre_dst": dst}
+        return {"_pre_link": src_link, "_pre_dst": dst, "_pre_target": old_target}
 
     def _precheck_dir_restore(self, args: dict[str, Any]) -> dict[str, Any] | None:
         link = str(args.get("link") or "")
@@ -3196,7 +3357,7 @@ class BackendService:
             return {"error": winmsgs._migrate_error_message("not_a_link"), "code": "not_a_link"}
         if not target or not os.path.isdir(target):
             return {"error": winmsgs._migrate_error_message("target_missing"), "code": "target_missing"}
-        return None
+        return {"_pre_target": target}
 
     def _precheck_link_find(self, args: dict[str, Any]) -> dict[str, Any] | None:
         raw_target = str(args.get("target") or "").strip().strip('"')
@@ -3244,6 +3405,8 @@ class BackendService:
                 "result_box": result_box,
                 "target": target,
                 "mode": mode,
+                "drives": list(drives),
+                "snapshot": snapshot,
             }
         }
 
