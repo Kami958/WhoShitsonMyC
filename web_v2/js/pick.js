@@ -80,7 +80,8 @@ function updatePickers() {
     const s = snapByPath(path);
     pick.classList.toggle("is-filled", !!s);
     pick.dataset.tip = s ? [s.note, s.root, fmtTime(s.scanned_at)].filter(Boolean).join("\n") : "";
-    el.textContent = s ? `${snapshotTitle(s)}  ${fmtShortTime(s.scanned_at)}` : t("pickPlaceholder");
+    el.textContent = s ? snapshotTitle(s) : t("pickPlaceholder");
+    pick.querySelector(".pick-time").textContent = s ? fmtShortTime(s.scanned_at) : "";
   };
   setPick("old", state.oldPath, "pickOld");
   setPick("new", state.newPath, "pickNew");

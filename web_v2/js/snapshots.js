@@ -1352,8 +1352,7 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     (isOld ? " sel-old" : "") +
     (isNew ? " sel-new" : "") +
     (isFlash ? " snap-flash" : "") +
-    (isPinned ? " is-pinned" : "") +
-    (incompReason ? " is-incompatible" : "");
+    (isPinned ? " is-pinned" : "");
   el.dataset.path = s.path;
   el.draggable = true;
   el.tabIndex = 0;
@@ -1382,6 +1381,7 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     ` data-tip="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
     ` aria-pressed="${isPinned ? "true" : "false"}"></button>`;
   el.innerHTML = `
+    ${role}
     <svg class="snap-drive" viewBox="0 0 24 24" stroke="currentColor" fill="none"
          stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M2.5 14 6 5.8A1.5 1.5 0 0 1 7.4 5h9.2a1.5 1.5 0 0 1 1.4.8l3.5 8.2"/>
@@ -1394,7 +1394,7 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     </div>
     <div class="snap-time">
       <span class="snap-ago">${fmtShortTime(s.scanned_at)}</span>
-      <span class="snap-root-side">${role}${autoTag}${pinBtn}</span>
+      <span class="snap-root-side">${autoTag}${pinBtn}</span>
     </div>`;
   return { el, isFlash };
 }
@@ -1456,6 +1456,7 @@ function renderSnapshotList(opts) {
     return;
   }
   _lastSnapRenderSig = nextSig;
+  const focused = list.contains(document.activeElement) ? document.activeElement.closest(".snap")?.dataset.path : null;
   _resetSnapDragState();
   _snapByNormPath = new Map();
   list.innerHTML = "";
@@ -1468,6 +1469,7 @@ function renderSnapshotList(opts) {
   const oldSnap = state.oldPath ? findSnap(state.oldPath) : null;
   const newSnap = state.newPath ? findSnap(state.newPath) : null;
   let flashEl = null;
+  let focusEl = null;
   const frag = document.createDocumentFragment();
 
   for (const fname of sectionOrder) {
@@ -1508,12 +1510,14 @@ function renderSnapshotList(opts) {
         const { el, isFlash } = buildSnapEl(s, pins, oldSnap, newSnap);
         body.appendChild(el);
         if (isFlash) flashEl = el;
+        if (focused && s.path === focused) focusEl = el;
       }
     }
     section.appendChild(body);
     frag.appendChild(section);
   }
   list.appendChild(frag);
+  focusEl?.focus({ preventScroll: true });
 
   if (flashEl) {
     try {
@@ -1975,7 +1979,6 @@ async function saveNoteDialog(raw) {
   closeNoteDialog();
   renderSnapshotList();
   updatePickers();
-  toast(t("noteSaving"));
 
   let res;
   try {
