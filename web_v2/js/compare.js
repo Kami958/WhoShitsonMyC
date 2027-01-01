@@ -3320,6 +3320,8 @@ function openCtxMenu(e, node) {
     el.classList.toggle("ctx-skipped-hide", isSkipped && el.dataset.cmd !== "reveal");
   });
   if (!isSkipped) {
+    const remove = menu.querySelector('[data-cmd="delete"]');
+    remove.classList.toggle("hidden", !!getSessionDeletedInfo(node.path));
     const migrate = menu.querySelector('[data-cmd="migrate"]');
     if (migrate) {
       // 只有普通目录可迁移；链接本身已经是目录链接，迁移没有意义

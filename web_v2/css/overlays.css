@@ -184,7 +184,7 @@
 }
 .ctx-sep.hidden { display: none; }
 .icon-menu-item:hover,
-.ctx-item:hover { background: var(--bg-hover); }
+.ctx-item:is(:hover, :focus-visible) { background: var(--bg-hover); }
 .ctx-item:hover .ctx-ico { color: var(--text); }
 .icon-menu-item.is-selected {
   background: color-mix(in srgb, var(--accent) 11%, transparent);
