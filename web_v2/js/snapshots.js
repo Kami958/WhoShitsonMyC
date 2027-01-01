@@ -1381,6 +1381,12 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     ` title="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
     ` aria-pressed="${isPinned ? "true" : "false"}"></button>`;
   el.innerHTML = `
+    <svg class="snap-drive" viewBox="0 0 24 24" stroke="currentColor" fill="none"
+         stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2.5 14 6 5.8A1.5 1.5 0 0 1 7.4 5h9.2a1.5 1.5 0 0 1 1.4.8l3.5 8.2"/>
+      <rect x="2.5" y="12.5" width="19" height="7" rx="2"/>
+      <path d="M6 16h.1M9 16h.1"/>
+    </svg>
     <div class="snap-root">
       <span class="snap-root-path">${escapeHtml(s.root)}</span>
       <span class="snap-size">${escapeHtml(fmtBytes(snapshotDisplaySize(s)))}</span>
