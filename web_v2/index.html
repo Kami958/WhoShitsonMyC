@@ -111,7 +111,7 @@
       <div class="side-section">
         <div class="side-group">
           <span data-i18n="snapRecords">快照记录</span>
-          <button type="button" id="snapshotActionsBtn" class="rd-icon-btn more-btn" popovertarget="snapshotActions" data-i18n-title="moreActions" title="更多操作">•••</button>
+          <button type="button" id="snapshotActionsBtn" class="rd-icon-btn more-btn" popovertarget="snapshotActions" data-tip-key="moreActions" data-i18n-aria-label="moreActions">•••</button>
           <div id="snapshotActions" popover class="action-menu">
             <button type="button" id="newFolderBtn"><span data-i18n="snapNewGroup"></span></button>
             <button type="button" id="snapSortMenuBtn"><span data-i18n="snapSortTitle"></span></button>
@@ -226,7 +226,7 @@
             </div>
             <svg class="pick-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
           </div>
-          <button id="swapBtn" class="btn-plain swap" type="button" data-i18n-title="swapTitle" title="交换基准与当前" disabled>
+          <button id="swapBtn" class="btn-plain swap" type="button" data-tip-key="swapTitle" data-i18n-aria-label="swapTitle" disabled>
             <svg class="rd-svg" style="width:13px;height:13px;" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h10M10.2 2.8 13 5.5l-2.8 2.7M13 10.5H3M5.8 7.8 3 10.5l2.8 2.7"/></svg>
           </button>
           <div class="pick pick-new" id="pickNew" role="button" tabindex="0">
@@ -238,7 +238,7 @@
           </div>
         </div>
         <div class="comparebar-actions">
-          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n-title="exitComparison" title="退出对比" disabled>✕</button>
+          <button id="clearPickBtn" class="btn-plain" type="button" data-tip-key="exitComparison" data-i18n-aria-label="exitComparison" disabled>✕</button>
         </div>
       </div>
       <div id="compareBusy" class="compare-busy hidden" aria-live="polite"></div>
@@ -247,18 +247,18 @@
       <div id="summaryBar" class="summary-bar hidden">
         <span class="summary-caption" data-i18n="totalChange">总变化</span>
         <span id="summaryDelta" class="summary-delta"></span>
-        <span id="sizeSourceHint" class="size-source-hint hidden"></span>
+        <span id="sizeSourceHint" tabindex="0" class="size-source-hint hidden"></span>
         <div id="activeFilterPills" class="rd-active-filter-pills"></div>
         <span class="spacer"></span>
         <div class="summary-icon-tools">
           <div id="treeSearchWrap" class="tree-search-wrap">
-            <button id="treeSearchToggle" class="rd-icon-btn tree-search-toggle" type="button" data-i18n-title="treeSearchOpenTitle" title="搜索名称或路径" aria-expanded="false">
+            <button id="treeSearchToggle" class="rd-icon-btn tree-search-toggle" type="button" data-tip-key="treeSearchOpenTitle" data-i18n-aria-label="treeSearchOpenTitle" aria-expanded="false">
               <svg class="rd-svg" style="width:13px;height:13px;color:var(--text-muted);" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
             </button>
             <input id="treeSearchInput" class="tree-search-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="treeSearchPlaceholder" placeholder="搜索名称或路径" />
-            <button id="treeSearchClear" class="btn-plain tree-search-clear hidden" type="button" data-i18n-title="treeSearchClearTitle" title="清除搜索">✕</button>
+            <button id="treeSearchClear" class="btn-plain tree-search-clear hidden" type="button" data-tip-key="treeSearchClearTitle" data-i18n-aria-label="treeSearchClearTitle">✕</button>
           </div>
-          <button type="button" id="treeActionsBtn" class="rd-icon-btn more-btn" popovertarget="treeActions" data-i18n-title="moreActions" title="更多操作">•••</button>
+          <button type="button" id="treeActionsBtn" class="rd-icon-btn more-btn" popovertarget="treeActions" data-tip-key="moreActions" data-i18n-aria-label="moreActions">•••</button>
           <div id="treeActions" popover class="action-menu">
             <button type="button" id="sortMenuBtn"><span data-i18n="sortSelTitle"></span></button>
             <button type="button" id="filterMenuBtn"><span data-i18n="treeFilter"></span></button>
@@ -2599,6 +2599,7 @@
   <script src="js/ui/number_enhancer.js?v=2.1.0"></script>
   <script src="js/ui/tree_enhancer.js?v=2.1.0"></script>
   <script src="js/ui/appearance_panel.js?v=2.1.0"></script>
+  <script src="js/ui/tooltip.js?v=2.1.0"></script>
   <script src="js/menus.js?v=2.1.0"></script>
   <script src="js/theme.js?v=2.1.0"></script>
   <script src="js/snapshots.js?v=2.1.0"></script>

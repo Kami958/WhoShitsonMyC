@@ -142,14 +142,14 @@ function openDropdown(which, anchor, opts) {
         item.classList.add("is-current-new");
       }
       const sRootKey = s && s.root ? normKey(s.root) : "";
+      let reason = "";
       if (peerRootKey && sRootKey && sRootKey !== peerRootKey) {
         item.classList.add("is-incompatible");
-        item.title = t("snapIncompatibleWithRole", s.root || "", peerSnap.root || "");
+        reason = t("snapIncompatibleWithRole", s.root || "", peerSnap.root || "");
       }
       item.innerHTML = `<div class="t">${escapeHtml(snapshotTitle(s))}</div>
         <div class="m">${fmtTime(s.scanned_at)}  ${fmtBytes(snapshotDisplaySize(s))}</div>`;
-      item.dataset.tip = [s.root, item.title].filter(Boolean).join("\n");
-      item.removeAttribute("title");
+      item.dataset.tip = [s.root, reason].filter(Boolean).join("\n");
       item.onclick = () => {
         if (o.onPick) o.onPick(s);
         else selectSnapshot(which, s.path);

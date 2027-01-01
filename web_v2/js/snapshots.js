@@ -1365,9 +1365,9 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
   const schedRunId = Number.isInteger(rawRunId) && rawRunId > 0 ? rawRunId : 0;
   const legacyAuto = String(s.auto_source || s.trigger_kind || "").trim().toLowerCase();
   const autoTag = schedRunId > 0
-    ? `<button type="button" draggable="false" class="snap-auto-tag is-link" data-act="sched-history" data-run-id="${schedRunId}" title="${escapeHtml(t("snapAutoRunTitle", schedRunId))}">${escapeHtml(t("snapAutoRunTag", schedRunId))}</button>`
+    ? `<button type="button" draggable="false" class="snap-auto-tag is-link" data-act="sched-history" data-run-id="${schedRunId}" data-tip="${escapeHtml(t("snapAutoRunTitle", schedRunId))}">${escapeHtml(t("snapAutoRunTag", schedRunId))}</button>`
     : legacyAuto
-    ? `<span class="snap-auto-tag" title="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
+    ? `<span class="snap-auto-tag" data-tip="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
     : "";
   el.dataset.tip = [
     s.note?.trim(), s.root, fmtTime(s.scanned_at),
@@ -1379,7 +1379,7 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
   const pinTitle = t(isPinned ? "snapUnpinTitle" : "snapPinTitle");
   const pinBtn =
     `<button type="button" draggable="false" class="snap-pin${isPinned ? " is-on" : ""}" data-act="pin"` +
-    ` title="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
+    ` data-tip="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
     ` aria-pressed="${isPinned ? "true" : "false"}"></button>`;
   el.innerHTML = `
     <svg class="snap-drive" viewBox="0 0 24 24" stroke="currentColor" fill="none"
@@ -2095,7 +2095,7 @@ function resetCompareView() {
   if (srcHint) {
     srcHint.classList.add("hidden");
     srcHint.classList.remove("is-fallback");
-    srcHint.removeAttribute("title");
+    delete srcHint.dataset.tip;
   }
   const sortMenu = $("#sortMenu");
   if (sortMenu) sortMenu.classList.add("hidden");

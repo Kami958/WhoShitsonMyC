@@ -1701,7 +1701,7 @@ function renderSummary(summary) {
     }
     const missing =
       (summary && summary.new && summary.new.actual_unrecorded) || 0;
-    srcHint.title = [
+    srcHint.dataset.tip = [
       fallbackText,
       missing > 0 ? t("sizePartialUnrecorded", missing.toLocaleString()) : "",
       t("sizeSourceTitle"),
