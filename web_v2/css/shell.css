@@ -542,21 +542,12 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
 .snap.is-drop-before::after { top: -4.5px; }
 .snap.is-drop-after::after { bottom: -4.5px; }
 .snap:hover { background: var(--bg-hover); }
-.snap.sel-old { --selection: var(--old); }
-.snap.sel-new { --selection: var(--new); }
-.snap:is(.sel-old, .sel-new) {
-  background: var(--bg);
-  box-shadow: var(--v2-shadow-sm);
+.snap[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-side));
 }
-.snap:is(.sel-old, .sel-new)::before {
-  content: "";
-  position: absolute;
-  inset: 13px auto 13px 0;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--selection);
+.snap[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-side));
 }
-.snap:is(.sel-old, .sel-new) :is(.snap-drive, .snap-size) { color: var(--selection); }
 .snap.is-incompatible {
   opacity: 0.45;
   filter: saturate(0.45);
@@ -634,8 +625,8 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
   align-items: center;
   height: 18px;
   padding: 0 6px;
-  border-radius: var(--v2-r-pill);
-  font-size: 10.5px;
+  border-radius: 4px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -722,20 +713,6 @@ button.snap-auto-tag.is-link:focus-visible {
   flex-shrink: 0;
 }
 
-.snap-note {
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  border-radius: 4px;
-  padding: 2px 4px;
-  margin-left: -4px;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.snap-note:hover { background: var(--bg-hover); color: var(--accent); }
 .side-foot {
   margin: 0 5px;
   border-top: 1px solid var(--border);

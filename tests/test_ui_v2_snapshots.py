@@ -31,11 +31,13 @@ Object.assign(ctx, {
   browseSnapshot: path => calls.push(path),
   doCompare: () => calls.push([state.oldPath, state.newPath]),
 });
-ctx.compareWithCurrent(snapshots[0]);
-assert.deepEqual(calls, [["first", "second"]]);
+ctx.compareWithA(snapshots[0]);
+assert.deepEqual(calls, [["second", "first"]]);
+assert.equal(ctx.snapshotTitle({...snapshots[0], note: " Before "}), "Before");
+assert.equal(ctx.snapshotTitle({...snapshots[0], note: " "}), snapshots[0].root);
 ctx.selectSnapshot("old", "other");
-ctx.compareWithCurrent(snapshots[2]);
-assert.deepEqual([state.oldPath, state.newPath], ["first", "second"]);
+ctx.compareWithA(snapshots[2]);
+assert.deepEqual([state.oldPath, state.newPath], ["second", "first"]);
 assert.equal(calls.length, 1);
 
 async function finish(source) {
@@ -45,13 +47,13 @@ async function finish(source) {
 (async () => {
   state.compared = true;
   await finish("manual");
-  assert.deepEqual([state.oldPath, state.newPath], ["first", "second"]);
+  assert.deepEqual([state.oldPath, state.newPath], ["second", "first"]);
   state.compared = false;
   state.oldPath = state.newPath = "";
   await finish("schedule");
   assert.equal(calls.length, 1);
   await finish("manual");
-  assert.deepEqual(calls, [["first", "second"], "other"]);
+  assert.deepEqual(calls, [["second", "first"], "other"]);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     subprocess.run(

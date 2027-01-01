@@ -18,14 +18,18 @@ function selectSnapshot(which, path) {
   if (state.oldPath && state.newPath) doCompare();
 }
 
-function compareWithCurrent(s) {
+function snapshotTitle(snapshot) {
+  return snapshot.note?.trim() || snapshot.root;
+}
+
+function compareWithA(s) {
   if (state.comparing) return;
-  const current = snapByPath(state.newPath);
-  if (!current || sameWinPath(current.path, s.path)) return browseSnapshot(s.path);
-  const reason = _getIncompatibleReason(s, null, current);
+  const base = snapByPath(state.oldPath);
+  if (!base) return browseSnapshot(s.path);
+  if (sameWinPath(base.path, s.path) || sameWinPath(state.newPath, s.path)) return;
+  const reason = _getIncompatibleReason(s, base, null);
   if (reason) return toast(reason, true);
-  const pair = [current, s].sort((a, b) => a.scanned_at - b.scanned_at);
-  [state.oldPath, state.newPath] = pair.map(item => item.path);
+  state.newPath = s.path;
   state.treeMode = "compare";
   updatePickers();
   renderSnapshotList();
@@ -75,8 +79,8 @@ function updatePickers() {
     const pick = document.getElementById(pickId);
     const s = snapByPath(path);
     pick.classList.toggle("is-filled", !!s);
-    pick.title = s?.note || "";
-    el.textContent = s ? `${fmtShortTime(s.scanned_at)} · ${s.root}` : t("pickPlaceholder");
+    pick.dataset.tip = s ? [s.note, s.root, fmtTime(s.scanned_at)].filter(Boolean).join("\n") : "";
+    el.textContent = s ? `${snapshotTitle(s)}  ${fmtShortTime(s.scanned_at)}` : t("pickPlaceholder");
   };
   setPick("old", state.oldPath, "pickOld");
   setPick("new", state.newPath, "pickNew");
@@ -142,16 +146,10 @@ function openDropdown(which, anchor, opts) {
         item.classList.add("is-incompatible");
         item.title = t("snapIncompatibleWithRole", s.root || "", peerSnap.root || "");
       }
-      const noteText = (s.note || "").trim();
-      const noteHtml = noteText
-        ? `<div class="n">${escapeHtml(noteText)}</div>`
-        : "";
-      const freeText = s.free_size > 0
-        ? `${t("freeLabel")} ${fmtBytes(s.free_size)}`
-        : `${t("freeLabel")} ${t("freeUnknown")}`;
-      item.innerHTML = `<div class="t">${fmtTime(s.scanned_at)}（${fmtAgo(s.scanned_at)}）</div>
-        <div class="m">${escapeHtml(s.root)} · <span class="dd-free">${freeText}</span> · ${fmtBytes(snapshotDisplaySize(s))}</div>
-        ${noteHtml}`;
+      item.innerHTML = `<div class="t">${escapeHtml(snapshotTitle(s))}</div>
+        <div class="m">${fmtTime(s.scanned_at)}  ${fmtBytes(snapshotDisplaySize(s))}</div>`;
+      item.dataset.tip = [s.root, item.title].filter(Boolean).join("\n");
+      item.removeAttribute("title");
       item.onclick = () => {
         if (o.onPick) o.onPick(s);
         else selectSnapshot(which, s.path);

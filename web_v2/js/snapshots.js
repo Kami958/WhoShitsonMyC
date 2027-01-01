@@ -1125,10 +1125,9 @@ function _ensureSnapshotListDragWired(list) {
     if (!s) return;
     const actEl = e.target.closest("[data-act]");
     const act = actEl?.dataset.act;
-    if (act === "note") editSnapshotNote(s);
-    else if (act === "pin") toggleSnapshotPin(s.path);
+    if (act === "pin") toggleSnapshotPin(s.path);
     else if (!act) {
-      if (e.ctrlKey || e.metaKey) compareWithCurrent(s);
+      if (e.ctrlKey || e.metaKey) compareWithA(s);
       else browseSnapshot(s.path);
     } else if (act === "sched-history") {
       e.stopPropagation();
@@ -1141,6 +1140,11 @@ function _ensureSnapshotListDragWired(list) {
 
   list.addEventListener("keydown", (e) => {
     if (!e.target.matches(".snap")) return;
+    if (e.key === "F2") {
+      e.preventDefault();
+      editSnapshotNote(snapByPath(e.target.dataset.path));
+      return;
+    }
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       e.target.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: e.ctrlKey }));
@@ -1169,7 +1173,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-note, a, input")
+        ? e.target.closest("button, a, input")
         : null;
     if (interactive) el.dataset.noDrag = "1";
     else delete el.dataset.noDrag;
@@ -1190,7 +1194,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-note, a, input")
+        ? e.target.closest("button, a, input")
         : null;
     if (el.dataset.noDrag === "1" || interactive || _snapDropBusy) {
       delete el.dataset.noDrag;
@@ -1322,9 +1326,9 @@ function openSnapshotMenu(s, event) {
     menu.append(button);
     return button;
   };
-  add("browseSnapshot", () => browseSnapshot(s.path));
-  if (state.newPath && !sameWinPath(s.path, state.newPath)) {
-    add("compareCurrent", () => compareWithCurrent(s));
+  if (snapByPath(state.oldPath) && !sameWinPath(s.path, state.oldPath) &&
+      !sameWinPath(s.path, state.newPath)) {
+    add("compareWithA", () => compareWithA(s));
   }
   add("editSnapNote", () => editSnapshotNote(s));
   add("folderMove", () => openMoveFolderDialog(s));
@@ -1354,9 +1358,9 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
   el.draggable = true;
   el.tabIndex = 0;
   el.setAttribute("role", "button");
-  const role = isOld && isNew ? "" : isOld
-    ? '<span class="snap-role old-c">' + t("pickOldLabel") + '</span>'
-    : isNew ? '<span class="snap-role new-c">' + t("pickNewLabel") + '</span>' : "";
+  el.setAttribute("aria-pressed", String(isOld || isNew));
+  const role = isOld ? '<span class="snap-role old-c">A</span>'
+    : isNew ? '<span class="snap-role new-c">B</span>' : "";
   const rawRunId = Number(s.schedule_run_id);
   const schedRunId = Number.isInteger(rawRunId) && rawRunId > 0 ? rawRunId : 0;
   const legacyAuto = String(s.auto_source || s.trigger_kind || "").trim().toLowerCase();
@@ -1365,15 +1369,12 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     : legacyAuto
     ? `<span class="snap-auto-tag" title="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
     : "";
-  const noteText = (s.note || "").trim();
-  const noteLine = noteText
-    ? `<div class="snap-note" draggable="false" data-act="note" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(noteText)}</div>`
-    : "";
-  el.title = [
-    s.root, fmtTime(s.scanned_at), t("filesN", (s.file_count || 0).toLocaleString()),
+  el.dataset.tip = [
+    s.note?.trim(), s.root, fmtTime(s.scanned_at),
+    t("filesN", (s.file_count || 0).toLocaleString()),
     s.free_size > 0 && t("freeLabel") + " " + fmtBytes(s.free_size),
-    s.compressed && t("tagCompressed") + " · " + fmtBytes(s.file_size || 0),
-    s.format_version && t("snapVersionTitle", s.format_version), incompReason, t("browseHint"),
+    s.compressed && t("tagCompressed") + " " + fmtBytes(s.file_size || 0),
+    s.format_version && t("snapVersionTitle", s.format_version), incompReason,
   ].filter(Boolean).join("\n");
   const pinTitle = t(isPinned ? "snapUnpinTitle" : "snapPinTitle");
   const pinBtn =
@@ -1388,14 +1389,13 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
       <path d="M6 16h.1M9 16h.1"/>
     </svg>
     <div class="snap-root">
-      <span class="snap-root-path">${escapeHtml(s.root)}</span>
+      <span class="snap-root-path">${escapeHtml(snapshotTitle(s))}</span>
       <span class="snap-size">${escapeHtml(fmtBytes(snapshotDisplaySize(s)))}</span>
     </div>
     <div class="snap-time">
       <span class="snap-ago">${fmtShortTime(s.scanned_at)}</span>
       <span class="snap-root-side">${role}${autoTag}${pinBtn}</span>
-    </div>
-    ${noteLine}`;
+    </div>`;
   return { el, isFlash };
 }
 
