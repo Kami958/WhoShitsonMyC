@@ -3,7 +3,7 @@
 
 function wireEvents() {
   $("#newScanBtn").onclick = newScan;
-  $("#compareBtn").onclick = doCompare;
+  if ($("#compareBtn")) $("#compareBtn").onclick = doCompare;
   $("#swapBtn").onclick = swapPick;
   $("#clearPickBtn").onclick = clearPick;
   $("#cancelScanBtn").onclick = () => state.api.cancel_scan();

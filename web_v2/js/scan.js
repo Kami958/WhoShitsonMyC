@@ -391,9 +391,6 @@ function hideScanOverlay() {
 /** 处理来自 Python 的事件推送。 */
 function onPyEvent(event, payload) {
   switch (event) {
-    case "update-available":
-      markUpdateAvailable();
-      break;
     case "confirm-close-window":
       if (typeof openCloseChoiceDialog === "function") openCloseChoiceDialog();
       break;

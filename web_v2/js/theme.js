@@ -1,4 +1,4 @@
-/* 主题与外链 */
+/* 主题 */
 "use strict";
 
 // ---- 主题 ----
@@ -19,43 +19,11 @@ function syncTitlebarTheme() {
 }
 
 /**
- * 更新主题按钮文案；可选同步原生标题栏 / 后端 store。
+ * 同步原生标题栏 / 后端 store。
  * 启动阶段在读完 YAML 前不要 syncBackend，否则会把默认 dark 写进 settings.yaml。
  */
 function applyThemeButton(syncBackend = true) {
-  const dark = document.documentElement.dataset.theme === "dark";
-  const btn = $("#themeToggle");
-  if (btn) {
-    const zh = typeof LANG === "string" ? LANG !== "en" : true;
-    const labelText = dark
-      ? (zh ? "深色" : "Dark")
-      : (zh ? "浅色" : "Light");
-    const labelEl = btn.querySelector(".theme-toggle-label");
-    if (labelEl) {
-      labelEl.textContent = labelText;
-    } else {
-      btn.textContent = labelText;
-    }
-    btn.setAttribute("data-theme-state", dark ? "dark" : "light");
-  }
   if (syncBackend) syncTitlebarTheme();
-}
-
-function toggleTheme() {
-  const html = document.documentElement;
-  const next = html.dataset.theme === "dark" ? "light" : "dark";
-  // 主界面按钮切换 = 固定该主题（覆盖「跟随系统」）
-  html.dataset.theme = next;
-  if (state._settings) state._settings.theme = next;
-  try { localStorage.setItem("theme", next); } catch (e) {}
-  applyThemeButton(true);
-  const customColors = state._settings && state._settings.ui_colors ? state._settings.ui_colors : null;
-  if (window.WsmcThemeEngine && typeof window.WsmcThemeEngine.reapplyThemeColors === "function") {
-    window.WsmcThemeEngine.reapplyThemeColors(customColors);
-  } else if (window.WsmcThemeEngine && typeof window.WsmcThemeEngine.syncWindowEdgeColor === "function") {
-    window.WsmcThemeEngine.syncWindowEdgeColor(customColors);
-  }
-  // 后端 set_theme 会写入 store / YAML（若开启持久化）
 }
 
 /** 主题偏好解析：auto 读系统深浅色（仅调用时判断，不监听变化）。 */
@@ -113,28 +81,4 @@ function restoreThemePreference() {
 function scheduleTitlebarSync() {
   syncTitlebarTheme();
   setTimeout(() => { syncTitlebarTheme(); }, 200);
-}
-
-const GITHUB_URL = "https://github.com/Kami958/WhoShitsonMyC";
-
-/** 后端查到新版本时，在 GitHub 按钮右上角点一个红点。 */
-function markUpdateAvailable() {
-  const btn = $("#githubBtn");
-  if (btn) btn.classList.add("has-update");
-}
-
-/** 用户点开 GitHub 后清掉红点：已经看到了，不必再提醒。 */
-function clearUpdateDot() {
-  const btn = $("#githubBtn");
-  if (btn) btn.classList.remove("has-update");
-}
-
-async function openGitHub() {
-  try {
-    const res = await state.api.open_url(GITHUB_URL);
-    if (res && res.error) toast(res.error, true);
-    else clearUpdateDot();
-  } catch (e) {
-    toast(String(e), true);
-  }
 }

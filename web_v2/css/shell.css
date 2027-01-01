@@ -742,17 +742,6 @@ button.snap-auto-tag.is-link:focus-visible {
   flex-direction: column;
   gap: 4px;
 }
-.side-foot-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 3px;
-}
-.side-foot-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
 /* Motion Prompt #125 双环呼吸脉冲 */
 @keyframes mp-live-pulse {
   0% { scale: 1; opacity: 0.72; }
@@ -778,51 +767,6 @@ button.snap-auto-tag.is-link:focus-visible {
   animation: mp-live-pulse calc(2200ms * var(--mp-scale)) var(--ease-out-cubic) infinite;
 }
 .side-watch-dot.is-unread { background: var(--grow); }
-.side-foot-links {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  padding-top: 1px;
-}
-.side-foot-links .btn-plain {
-  flex: 1;
-  height: 26px;
-  padding: 0 6px;
-  gap: 4px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-dim);
-  position: relative;
-}
-.theme-toggle-btn .theme-icon,
-.github-btn .github-icon {
-  width: 13.5px;
-  height: 13.5px;
-  flex-shrink: 0;
-  display: block;
-}
-.theme-toggle-btn .theme-icon-moon { display: none; }
-html[data-theme="dark"] .theme-toggle-btn .theme-icon-sun { display: none; }
-html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
-.github-btn.has-update::before,
-.github-btn.has-update::after {
-  content: "";
-  position: absolute;
-  top: 3px;
-  right: 4px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--grow);
-  pointer-events: none;
-}
-.github-btn.has-update::after {
-  box-shadow: 0 0 0 1.5px var(--bg-side);
-}
-.github-btn.has-update::before {
-  animation: mp-live-pulse calc(2200ms * var(--mp-scale)) var(--ease-out-cubic) infinite;
-}
-
 /* ==================== 中央内嵌圆角纯白主工作画布（1:1 对齐 .rd-workspace） ==================== */
 .main {
   flex: 1;
@@ -964,43 +908,6 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
   gap: 5px;
   flex-shrink: 0;
 }
-.compare-btn {
-  min-width: 58px;
-  height: 31px;
-}
-
-.tool-rail-toggle {
-  appearance: none;
-  width: auto !important;
-  min-width: max-content !important;
-  height: 31px !important;
-  padding: 0 11px !important;
-  border-radius: var(--v2-r-sm) !important;
-  border: 1px solid var(--border-strong) !important;
-  background: var(--bg) !important;
-  color: var(--text) !important;
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  box-shadow: var(--v2-shadow-sm);
-  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
-}
-.tool-rail-toggle:hover {
-  background: var(--v2-surface-2) !important;
-  border-color: color-mix(in srgb, var(--text) 24%, var(--border-strong)) !important;
-}
-.tool-rail-toggle[aria-expanded="true"] {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--border)) !important;
-  color: var(--accent) !important;
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg)) !important;
-}
-
 .compare-busy {
   padding: 5px 14px;
   font-size: 12px;
@@ -1035,8 +942,7 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
 .summary-delta.shrink { color: var(--shrink); }
 .summary-delta.size { color: var(--accent); }
 
-.size-source-hint,
-.browse-mode-hint {
+.size-source-hint {
   display: inline-flex;
   align-items: center;
   height: 20px;
@@ -1048,7 +954,7 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
 }
 .size-source-hint { background: var(--v2-surface-3); color: var(--text-dim); }
 .size-source-hint.is-fallback { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
-.browse-mode-hint { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
+
 
 .summary-icon-tools {
   display: flex;
@@ -1110,8 +1016,7 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
   color: var(--text-muted);
 }
 
-/* 辅助条：回落说明、跳过警告、多选批量操作条 */
-.size-fallback-row,
+/* 辅助条：跳过警告、多选批量操作条 */
 .skip-warn,
 .tree-select-bar {
   padding: 6px 14px;
@@ -1123,7 +1028,6 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
   gap: 10px;
   flex-shrink: 0;
 }
-.size-fallback-row,
 .skip-warn {
   background: color-mix(in srgb, var(--warn) 9%, var(--bg));
   color: var(--warn);

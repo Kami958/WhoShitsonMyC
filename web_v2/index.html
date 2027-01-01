@@ -113,16 +113,16 @@
           <span data-i18n="snapRecords">快照记录</span>
           <button type="button" id="snapshotActionsBtn" class="rd-icon-btn more-btn" popovertarget="snapshotActions" data-i18n-title="moreActions" title="更多操作">•••</button>
           <div id="snapshotActions" popover class="action-menu">
-            <button type="button" id="newFolderBtn"><span data-i18n="folderNewTitle"></span></button>
+            <button type="button" id="newFolderBtn"><span data-i18n="snapNewGroup"></span></button>
             <button type="button" id="snapSortMenuBtn"><span data-i18n="snapSortTitle"></span></button>
             <hr>
             <button type="button" id="refreshSnapsBtn"><span data-i18n="refresh"></span></button>
-            <button type="button" id="importSnapsBtn"><span data-i18n="importSnapsTitle"></span></button>
+            <button type="button" id="importSnapsBtn"><span data-i18n="snapImport"></span></button>
             <button type="button" id="openDirBtn"><span data-i18n="openDirTitle"></span></button>
             <hr>
             <button type="button" id="scheduleBtn"><span data-i18n="scheduleBtn"></span></button>
             <button type="button" id="dirWatchBtn"><span data-i18n="dirWatchBtn"></span><span id="dirWatchBtnDot" class="side-watch-dot hidden" aria-hidden="true"></span></button>
-            <button type="button" id="toolRailToggle"><span data-i18n="toolRailBtn"></span><span id="toolPendingPill" class="rd-badge rd-badge-grow hidden" aria-hidden="true"></span></button>
+            <button type="button" id="toolRailToggle"><span data-i18n="treeTools"></span><span id="toolPendingPill" class="rd-badge rd-badge-grow hidden" aria-hidden="true"></span></button>
           </div>
         </div>
         <div id="snapSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="snapSortMenuBtn"></div>
@@ -238,8 +238,7 @@
           </div>
         </div>
         <div class="comparebar-actions">
-          <button id="compareBtn" class="btn-primary compare-btn" type="button" data-i18n="compare" disabled>对比</button>
-          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n-title="browseSnapshotTitle" title="展开" disabled>✕</button>
+          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n-title="exitComparison" title="退出对比" disabled>✕</button>
         </div>
       </div>
       <div id="compareBusy" class="compare-busy hidden" aria-live="polite"></div>
@@ -262,12 +261,12 @@
           <button type="button" id="treeActionsBtn" class="rd-icon-btn more-btn" popovertarget="treeActions" data-i18n-title="moreActions" title="更多操作">•••</button>
           <div id="treeActions" popover class="action-menu">
             <button type="button" id="sortMenuBtn"><span data-i18n="sortSelTitle"></span></button>
-            <button type="button" id="filterMenuBtn"><span data-i18n="filterTitle"></span></button>
+            <button type="button" id="filterMenuBtn"><span data-i18n="treeFilter"></span></button>
             <button type="button" id="treeMultiSelectBtn"><span data-i18n="treeMultiSelectTitle"></span></button>
             <button type="button" id="gotoPathBtn"><span data-i18n="gotoPathBtnTitle"></span><kbd>Ctrl+L</kbd></button>
             <button type="button" id="collapseAllBtn"><span data-i18n="collapseAllTitle"></span></button>
             <hr>
-            <button type="button" id="treeToolsBtn"><span data-i18n="toolRailBtn"></span></button>
+            <button type="button" id="treeToolsBtn"><span data-i18n="treeTools"></span></button>
           </div>
         </div>
       </div>

@@ -396,62 +396,6 @@ body.is-tool-panel-resizing .sidebar {
 body.is-tool-panel-resizing .main {
   contain: strict;
 }
-.tool-rail-toggle {
-  /* comparebar 内的流式子项：紧贴清空按钮右侧，高度与圆角与对比/清空按钮一致 */
-  flex-shrink: 0;
-  align-self: center;
-  width: 20px;
-  height: 36px;
-  margin-left: 4px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-side);
-  color: var(--text-muted);
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.225s cubic-bezier(0.25, 0.1, 0.25, 1),
-              color 0.225s cubic-bezier(0.25, 0.1, 0.25, 1),
-              border-color 0.225s cubic-bezier(0.25, 0.1, 0.25, 1),
-              transform 0.225s cubic-bezier(0.25, 0.1, 0.25, 1);
-}
-/* 展开态：chevron 朝左（默认朝左的三角），按钮用强调色提示已展开 */
-#toolRailToggle.open {
-  color: var(--accent);
-  background: var(--bg-active);
-  border-color: var(--accent);
-}
-.tool-rail-toggle:hover {
-  background: var(--bg-hover);
-  color: var(--accent);
-}
-#toolRailToggle.open:hover {
-  background: var(--bg-hover);
-}
-.tool-rail-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-.tool-rail-chevron {
-  width: 0;
-  height: 0;
-  border-style: solid;
-  border-width: 5px 0 5px 7px;
-  border-color: transparent transparent transparent currentColor;
-  display: block;
-  /* 跟面板过渡同步 */
-  transition: transform 0.225s cubic-bezier(0.25, 0.1, 0.25, 1);
-}
-/* 默认（收起）：chevron 朝右 */
-.tool-rail-chevron {
-  transform: rotate(180deg);
-}
-/* 展开：chevron 朝左 */
-#toolRailToggle.open .tool-rail-chevron {
-  transform: rotate(0deg);
-}
 .tool-panel {
   width: var(--tool-panel-w, 340px);
   flex-shrink: 0;

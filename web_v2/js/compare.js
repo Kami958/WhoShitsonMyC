@@ -621,10 +621,6 @@ async function doCompare() {
     state.searchPreheat = "idle";
     state.searchPreheatKey = "";
   }
-  const btn = $("#compareBtn");
-  btn.disabled = true;
-  // 按钮保持短文案「对比」，长状态放到下方独立行，避免顶栏被「正在解压…」撑乱
-  btn.textContent = t("compare");
   // 是否真要解压以后端会话缓存为准，避免同快照再点对比误提示「正在解压」
   let needDecompress = false;
   try {
@@ -657,11 +653,10 @@ async function doCompare() {
   const empty = $("#emptyState");
   const emptyTitle = empty && empty.querySelector(".empty-title");
   const prevEmptyTitle = emptyTitle ? emptyTitle.textContent : "";
-  let showedSkeleton = false;
   if (empty && !empty.classList.contains("hidden") && emptyTitle) {
     emptyTitle.textContent = busyText;
   } else if (state.compared) {
-    showedSkeleton = showTreeSkeleton();
+    showTreeSkeleton();
   }
   let succeeded = false;
   try {
@@ -670,7 +665,6 @@ async function doCompare() {
       toast(res.error, true);
       return;
     }
-    succeeded = true;
     state.compared = true;
     state.treeMode = "compare";
     state.compareRoot = res.summary.new.root;
@@ -694,19 +688,21 @@ async function doCompare() {
     syncSummaryToolButtons();
     renderSummary(res.summary);
     renderTopLevel(res.nodes);
+    succeeded = true;
     // 搜索仅回车触发；内存索引在打开搜索框时再预热
   } catch (err) {
     toast(t("compareFailed", err), true);
   } finally {
-    if (!succeeded && showedSkeleton && state._topNodes) {
-      renderTopLevel(state._topNodes);
+    if (!succeeded) {
+      state.oldPath = state.newPath = "";
+      resetCompareView();
+      renderSnapshotList();
     }
     state.comparing = false;
     setCompareBusy("");
     if (emptyTitle) {
       emptyTitle.textContent = prevEmptyTitle || t("emptyTitle");
     }
-    btn.textContent = t("compare");
     updatePickers();
     if (typeof _flushQueuedBackendSync === "function") _flushQueuedBackendSync();
   }
@@ -763,11 +759,10 @@ async function browseSnapshot(path) {
   const empty = $("#emptyState");
   const emptyTitle = empty && empty.querySelector(".empty-title");
   const prevEmptyTitle = emptyTitle ? emptyTitle.textContent : "";
-  let showedSkeleton = false;
   if (empty && !empty.classList.contains("hidden") && emptyTitle) {
     emptyTitle.textContent = busyText;
   } else if (state.compared) {
-    showedSkeleton = showTreeSkeleton();
+    showTreeSkeleton();
   }
   let succeeded = false;
   try {
@@ -776,7 +771,6 @@ async function browseSnapshot(path) {
       toast(res.error, true);
       return;
     }
-    succeeded = true;
     state.compared = true;
     state.treeMode = "browse";
     state.compareRoot = (res.summary && res.summary.new && res.summary.new.root) || "";
@@ -792,11 +786,14 @@ async function browseSnapshot(path) {
     syncSummaryToolButtons();
     renderSummary(res.summary);
     renderTopLevel(res.nodes);
+    succeeded = true;
   } catch (err) {
     toast(t("browseFailed", err), true);
   } finally {
-    if (!succeeded && showedSkeleton && state._topNodes) {
-      renderTopLevel(state._topNodes);
+    if (!succeeded) {
+      state.oldPath = state.newPath = "";
+      resetCompareView();
+      renderSnapshotList();
     }
     state.comparing = false;
     setCompareBusy("");

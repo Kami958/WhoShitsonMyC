@@ -37,10 +37,10 @@ function swapPick() {
   if (swapBtn) swapBtn.classList.toggle("is-flipped");
   updatePickers();
   renderSnapshotList();
-  if (state.compared && state.oldPath && state.newPath) doCompare();
+  if (state.oldPath && state.newPath) doCompare();
 }
 
-/** 清空基准与当前的选择，并撤下已出的对比结果。 */
+/** 退出对比，浏览当前侧快照。 */
 function clearPick() {
   if (state.comparing) return;
   if (state.newPath && state.oldPath !== state.newPath) return browseSnapshot(state.newPath);
@@ -78,9 +78,6 @@ function updatePickers() {
   setPick("old", state.oldPath, "pickOld");
   setPick("new", state.newPath, "pickNew");
 
-  // 同一快照也可点「对比」：进入占用展开
-  const ok = !!(state.oldPath && state.newPath);
-  $("#compareBtn").disabled = !ok || state.comparing;
   $("#swapBtn").disabled = state.comparing || !(state.oldPath || state.newPath);
   $("#clearPickBtn").disabled = state.comparing || !(state.oldPath || state.newPath);
 }

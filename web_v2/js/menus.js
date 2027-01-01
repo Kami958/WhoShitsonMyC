@@ -22,6 +22,13 @@ window.wsmcRegisterShellInit(() => {
       if (e.target.closest("button")) menu.hidePopover();
     }, true);
   }
+  for (const pick of document.querySelectorAll(".pick")) {
+    pick.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      pick.click();
+    });
+  }
   $("#treeToolsBtn").onclick = () => toggleToolPanel();
 
   document.addEventListener("keydown", (e) => {
