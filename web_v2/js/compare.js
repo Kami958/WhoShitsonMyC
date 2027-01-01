@@ -57,9 +57,6 @@ function setTreeMultiSelectMode(on) {
   if (window.WsmcTreeEnhancer && typeof window.WsmcTreeEnhancer.onMultiSelectChanged === "function") {
     window.WsmcTreeEnhancer.onMultiSelectChanged(state.treeMultiSelect || treeSelectionCount() > 0);
   }
-  if (state.treeMultiSelect && typeof detachSharedRowActions === "function") {
-    detachSharedRowActions();
-  }
 }
 
 function toggleTreeMultiSelectMode() {
@@ -316,10 +313,6 @@ function syncSessionDeletedToDom() {
       badge.remove();
     }
   });
-  if (_v2SharedActsRow && _v2SharedActsEl && _v2SharedActsNode) {
-    const delBtn = _v2SharedActsEl.querySelector('[data-v2-act="delete"]');
-    if (delBtn) delBtn.classList.toggle("hidden", !!getSessionDeletedInfo(_v2SharedActsNode.path));
-  }
 }
 
 function markSessionDeletedBatch(root, relPaths, permanent) {
@@ -628,10 +621,6 @@ async function doCompare() {
     state.searchPreheat = "idle";
     state.searchPreheatKey = "";
   }
-  const btn = $("#compareBtn");
-  btn.disabled = true;
-  // 按钮保持短文案「对比」，长状态放到下方独立行，避免顶栏被「正在解压…」撑乱
-  btn.textContent = t("compare");
   // 是否真要解压以后端会话缓存为准，避免同快照再点对比误提示「正在解压」
   let needDecompress = false;
   try {
@@ -664,11 +653,10 @@ async function doCompare() {
   const empty = $("#emptyState");
   const emptyTitle = empty && empty.querySelector(".empty-title");
   const prevEmptyTitle = emptyTitle ? emptyTitle.textContent : "";
-  let showedSkeleton = false;
   if (empty && !empty.classList.contains("hidden") && emptyTitle) {
     emptyTitle.textContent = busyText;
   } else if (state.compared) {
-    showedSkeleton = showTreeSkeleton();
+    showTreeSkeleton();
   }
   let succeeded = false;
   try {
@@ -677,7 +665,6 @@ async function doCompare() {
       toast(res.error, true);
       return;
     }
-    succeeded = true;
     state.compared = true;
     state.treeMode = "compare";
     state.compareRoot = res.summary.new.root;
@@ -701,19 +688,21 @@ async function doCompare() {
     syncSummaryToolButtons();
     renderSummary(res.summary);
     renderTopLevel(res.nodes);
+    succeeded = true;
     // 搜索仅回车触发；内存索引在打开搜索框时再预热
   } catch (err) {
     toast(t("compareFailed", err), true);
   } finally {
-    if (!succeeded && showedSkeleton && state._topNodes) {
-      renderTopLevel(state._topNodes);
+    if (!succeeded) {
+      state.oldPath = state.newPath = "";
+      resetCompareView();
+      renderSnapshotList();
     }
     state.comparing = false;
     setCompareBusy("");
     if (emptyTitle) {
       emptyTitle.textContent = prevEmptyTitle || t("emptyTitle");
     }
-    btn.textContent = t("compare");
     updatePickers();
     if (typeof _flushQueuedBackendSync === "function") _flushQueuedBackendSync();
   }
@@ -770,11 +759,10 @@ async function browseSnapshot(path) {
   const empty = $("#emptyState");
   const emptyTitle = empty && empty.querySelector(".empty-title");
   const prevEmptyTitle = emptyTitle ? emptyTitle.textContent : "";
-  let showedSkeleton = false;
   if (empty && !empty.classList.contains("hidden") && emptyTitle) {
     emptyTitle.textContent = busyText;
   } else if (state.compared) {
-    showedSkeleton = showTreeSkeleton();
+    showTreeSkeleton();
   }
   let succeeded = false;
   try {
@@ -783,7 +771,6 @@ async function browseSnapshot(path) {
       toast(res.error, true);
       return;
     }
-    succeeded = true;
     state.compared = true;
     state.treeMode = "browse";
     state.compareRoot = (res.summary && res.summary.new && res.summary.new.root) || "";
@@ -799,11 +786,14 @@ async function browseSnapshot(path) {
     syncSummaryToolButtons();
     renderSummary(res.summary);
     renderTopLevel(res.nodes);
+    succeeded = true;
   } catch (err) {
     toast(t("browseFailed", err), true);
   } finally {
-    if (!succeeded && showedSkeleton && state._topNodes) {
-      renderTopLevel(state._topNodes);
+    if (!succeeded) {
+      state.oldPath = state.newPath = "";
+      resetCompareView();
+      renderSnapshotList();
     }
     state.comparing = false;
     setCompareBusy("");
@@ -1638,7 +1628,8 @@ function openSummaryMenu(kind, anchor) {
   if (kind === "filter") _fillFilterMenu(menu);
   else _fillIconMenu(menu, cfg.options, cfg.current(), cfg.onPick);
 
-  const r = anchor.getBoundingClientRect();
+  const trigger = anchor.closest(".action-menu");
+  const r = (trigger ? document.getElementById(trigger.id + "Btn") : anchor).getBoundingClientRect();
   menu.classList.remove("hidden");
   // 先显示再量宽，贴按钮右对齐，避免溢出视口
   const mw = menu.offsetWidth || 180;
@@ -1656,22 +1647,15 @@ function renderSummary(summary) {
 
   const cap = document.querySelector("#summaryBar .summary-caption");
   const dEl = $("#summaryDelta");
-  const browseHint = $("#browseModeHint");
   const srcHint = $("#sizeSourceHint");
-  const fbNote = $("#sizeFallbackNote");
-  const fbRow = $("#sizeFallbackRow");
-
-  // 取数口径标签：只写口径词；旧快照回落到逻辑占用时，标签转为警告色，
-  // 说明另起一行，不塞进标签。
-  const source = (summary && summary.size_source) || "actual";
+  const source = summary?.size_source || "actual";
+  let fallbackText = "";
   const fallback = !!(summary && summary.size_fallback);
   if (srcHint) {
     srcHint.textContent =
       source === "actual" ? t("sizeSourceActual") : t("sizeSourceLogical");
     srcHint.classList.remove("hidden");
     srcHint.classList.toggle("is-fallback", fallback);
-  }
-  if (fbNote) {
     if (fallback) {
       // 哪一侧没有数据要说清楚：只有基准侧旧、只有当前侧旧、两侧都旧，
       // 说法不同。后端已按侧给出原因，这里不再用合并后的单一原因。
@@ -1701,9 +1685,9 @@ function renderSummary(summary) {
         const bothWhy = sides.some((s) => s.why !== "unrecorded")
           ? t("sizeFallbackWhyVersion")
           : t("sizeFallbackWhyUnrecorded");
-        fbNote.textContent = t("sizeFallbackBoth", bothWhy);
+        fallbackText = t("sizeFallbackBoth", bothWhy);
       } else if (sides.length === 1) {
-        fbNote.textContent = t(
+        fallbackText = t(
           "sizeFallbackOne",
           sides[0].who,
           whyKey(sides[0].why)
@@ -1712,24 +1696,16 @@ function renderSummary(summary) {
         // 后端没给出分侧结果时只说明原因，不猜是哪一侧，也不硬编码成
         // 「版本过低」——那份快照可能版本不低，只是没采集。
         const reason = (summary && summary.fallback_reason) || "version";
-        fbNote.textContent = t("sizeFallbackGeneric", whyKey(reason));
+        fallbackText = t("sizeFallbackGeneric", whyKey(reason));
       }
-      fbNote.classList.remove("hidden");
-      if (fbRow) fbRow.classList.remove("hidden");
-    } else {
-      fbNote.classList.add("hidden");
-      if (fbRow) fbRow.classList.add("hidden");
     }
-  }
-  // 采集过但有漏网条目时，在口径标签的悬停里披露出缺口，不在行内再增文字
-  if (srcHint) {
     const missing =
       (summary && summary.new && summary.new.actual_unrecorded) || 0;
-    if (missing > 0) {
-      srcHint.title = t("sizePartialUnrecorded", missing.toLocaleString());
-    } else {
-      srcHint.removeAttribute("title");
-    }
+    srcHint.dataset.tip = [
+      fallbackText,
+      missing > 0 ? t("sizePartialUnrecorded", missing.toLocaleString()) : "",
+      t("sizeSourceTitle"),
+    ].filter(Boolean).join("\n");
   }
   const animateSummaryValue = (targetVal, formatter) => {
     if (dEl._mpCountRaf) {
@@ -1771,16 +1747,11 @@ function renderSummary(summary) {
     const total = (summary && summary.new && summary.new.total_size) || 0;
     dEl.className = "summary-delta size";
     animateSummaryValue(total, fmtBytes);
-    if (browseHint) {
-      browseHint.textContent = t("browseModeHint");
-      browseHint.classList.remove("hidden");
-    }
   } else {
     if (cap) cap.textContent = t("totalChange");
     const delta = summary.total_delta;
     dEl.className = "summary-delta " + (delta >= 0 ? "grow" : "shrink");
     animateSummaryValue(delta, fmtDelta);
-    if (browseHint) browseHint.classList.add("hidden");
   }
 
   const skipped = summary.old.skipped_count + summary.new.skipped_count;
@@ -2214,7 +2185,6 @@ const SORTERS = {
 
 function renderTopLevel(nodes) {
   _ensureTreeWrapDelegation();
-  detachSharedRowActions();
   state._topNodes = nodes;
   // 会话索引：path → 完整节点数据，供圈选等场景按路径取回大小字段
   state._pathNodeMap = {};
@@ -2309,241 +2279,12 @@ function buildLevel(nodes, depth) {
   return frag;
 }
 
-/* 全树共享的单实例浮层悬停操作条：固定挂在 #treeWrap，零树内 DOM 插拔 + 35ms 划过防抖 */
-let _v2SharedActsEl = null;
-let _v2SharedActsRow = null;
-let _v2SharedActsNode = null;
-let _v2SharedActsLang = null;
-let _v2SharedActsShowTimer = 0;
-let _v2SharedActsHideTimer = 0;
-let _v2SharedActsHovered = false;
-
-function _isTreeRowVisible(nodeEl, stopAt) {
-  let cur = nodeEl;
-  while (cur && cur !== stopAt) {
-    if (cur.hidden) return false;
-    if (cur.classList && cur.classList.contains("hidden")) return false;
-    if (cur.style && cur.style.display === "none") return false;
-    if (typeof getComputedStyle === "function") {
-      const cs = getComputedStyle(cur);
-      if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
-    }
-    cur = cur.parentElement;
-  }
-  return true;
-}
-
-function _getVisibleSharedActionButtons(actsEl) {
-  if (!actsEl || !actsEl.classList.contains("is-visible")) return [];
-  return Array.from(actsEl.querySelectorAll(".v2-mini-act")).filter((btn) => {
-    if (btn.disabled || btn.hidden || btn.classList.contains("hidden")) return false;
-    if (typeof getComputedStyle === "function" && getComputedStyle(btn).display === "none") return false;
-    return true;
-  });
-}
-
-function _findNextVisibleTreeRow(row) {
-  const wrapEl = $("#treeWrap");
-  if (!row || !wrapEl) return null;
-  const scope = row.closest("#v2MillerRight") || document.getElementById("tree") || wrapEl;
-  const allRows = Array.from(scope.querySelectorAll(".node"));
-  const idx = allRows.indexOf(row);
-  if (idx < 0) return null;
-  for (let i = idx + 1; i < allRows.length; i++) {
-    const candidate = allRows[i];
-    if (_isTreeRowVisible(candidate, wrapEl)) return candidate;
-  }
-  return null;
-}
-
-function getSharedRowActionsRow() {
-  return _v2SharedActsRow;
-}
-
-function _ensureSharedRowActionsEl() {
-  const wrapEl = $("#treeWrap");
-  if (!wrapEl) return null;
-  if (_v2SharedActsEl) {
-    if (_v2SharedActsEl.parentNode !== wrapEl) wrapEl.appendChild(_v2SharedActsEl);
-    return _v2SharedActsEl;
-  }
-  const wrap = document.createElement("div");
-  wrap.className = "v2-row-actions";
-  wrap.id = "v2SharedRowActions";
-  wrap.innerHTML =
-    `<button type="button" class="v2-mini-act" data-v2-act="migrate"></button>` +
-    `<button type="button" class="v2-mini-act" data-v2-act="watch"></button>` +
-    `<button type="button" class="v2-mini-act" data-v2-act="reveal"></button>` +
-    `<button type="button" class="v2-mini-act is-danger" data-v2-act="delete"></button>`;
-  wrap.addEventListener("pointerenter", () => {
-    _v2SharedActsHovered = true;
-    clearTimeout(_v2SharedActsHideTimer);
-    _v2SharedActsHideTimer = 0;
-  });
-  wrap.addEventListener("pointerleave", () => {
-    _v2SharedActsHovered = false;
-    scheduleHideSharedRowActions();
-  });
-  wrap.addEventListener("focusout", (e) => {
-    const rel = e.relatedTarget;
-    if (rel && (wrap.contains(rel) || (_v2SharedActsRow && _v2SharedActsRow.contains(rel)))) return;
-    detachSharedRowActions();
-  });
-  wrap.addEventListener("keydown", (e) => {
-    if (e.key !== "Tab" || e.ctrlKey || e.metaKey || e.altKey) return;
-    const btns = _getVisibleSharedActionButtons(wrap);
-    if (!btns.length) return;
-    const active = document.activeElement;
-    if (e.shiftKey) {
-      if (active === btns[0] && _v2SharedActsRow && _v2SharedActsRow.isConnected && _isTreeRowVisible(_v2SharedActsRow, wrapEl)) {
-        e.preventDefault();
-        _v2SharedActsRow.focus();
-      }
-    } else if (active === btns[btns.length - 1] && _v2SharedActsRow && _v2SharedActsRow.isConnected) {
-      const nextRow = _findNextVisibleTreeRow(_v2SharedActsRow);
-      if (nextRow) {
-        e.preventDefault();
-        nextRow.focus();
-      }
-    }
-  });
-  wrap.addEventListener("click", async (e) => {
-    const btn = e.target && e.target.closest ? e.target.closest("[data-v2-act]") : null;
-    const node = _v2SharedActsNode;
-    if (!btn || !node) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const act = btn.dataset.v2Act;
-    if (act === "migrate") {
-      const abs = fullPath(state.compareRoot, node.path);
-      if (typeof openMigrateTab === "function") openMigrateTab(abs);
-    } else if (act === "watch") {
-      if (typeof openDirWatchDialogForPath === "function") {
-        openDirWatchDialogForPath(fullPath(state.compareRoot, node.path));
-      }
-    } else if (act === "reveal") {
-      const root = (node && node._revealRoot) || state.compareRoot;
-      const res = await state.api.reveal_path(root, node.path);
-      if (res && res.error) toast(res.error, true);
-      else if (res && res.message) toastWarn(res.message);
-    } else if (act === "delete") {
-      if (typeof addCompareNodeToPending === "function") addCompareNodeToPending(node);
-    }
-  });
-  wrapEl.appendChild(wrap);
-  _v2SharedActsEl = wrap;
-  return wrap;
-}
-
-function detachSharedRowActions() {
-  clearTimeout(_v2SharedActsShowTimer);
-  _v2SharedActsShowTimer = 0;
-  clearTimeout(_v2SharedActsHideTimer);
-  _v2SharedActsHideTimer = 0;
-  _v2SharedActsHovered = false;
-  if (_v2SharedActsRow) {
-    _v2SharedActsRow.classList.remove("is-acts-hover");
-  }
-  if (_v2SharedActsEl) {
-    _v2SharedActsEl.classList.remove("is-visible", "is-selected-row");
-  }
-  _v2SharedActsRow = null;
-  _v2SharedActsNode = null;
-}
-
-function scheduleHideSharedRowActions() {
-  clearTimeout(_v2SharedActsShowTimer);
-  _v2SharedActsShowTimer = 0;
-  clearTimeout(_v2SharedActsHideTimer);
-  _v2SharedActsHideTimer = setTimeout(() => {
-    _v2SharedActsHideTimer = 0;
-    if (!_v2SharedActsHovered) detachSharedRowActions();
-  }, 55);
-}
-
-function scheduleShowSharedRowActions(row) {
-  clearTimeout(_v2SharedActsShowTimer);
-  _v2SharedActsShowTimer = 0;
-  if (!row || isTreeMultiSelectMode()) return;
-  clearTimeout(_v2SharedActsHideTimer);
-  _v2SharedActsHideTimer = 0;
-  if (_v2SharedActsRow === row && _v2SharedActsEl && _v2SharedActsEl.classList.contains("is-visible")) {
-    return;
-  }
-  _v2SharedActsShowTimer = setTimeout(() => {
-    _v2SharedActsShowTimer = 0;
-    if (row.isConnected && !isTreeMultiSelectMode() && (row.matches(":hover") || row.matches(":focus-within"))) {
-      attachSharedRowActions(row);
-    }
-  }, 35);
-}
-
-function attachSharedRowActions(row) {
-  if (!row || !row.isConnected || isTreeMultiSelectMode()) return;
-  const wrapEl = $("#treeWrap");
-  if (!wrapEl) return;
-  const node =
-    row._v2Node ||
-    (state._pathNodeMap && row.dataset.path ? state._pathNodeMap[_treePathKey(row.dataset.path)] : null);
-  if (!node) return;
-  const el = _ensureSharedRowActionsEl();
-  if (!el) return;
-  const isZh = typeof LANG === "string" ? LANG !== "en" : true;
-  if (_v2SharedActsLang !== isZh) {
-    _v2SharedActsLang = isZh;
-    const m = el.children[0];
-    const w = el.children[1];
-    const r = el.children[2];
-    const d = el.children[3];
-    if (m) m.textContent = isZh ? "迁移" : "Migrate";
-    if (w) w.textContent = isZh ? "监控" : "Watch";
-    if (r) r.textContent = isZh ? "打开目录" : "Open";
-    if (d) d.textContent = isZh ? "待删除" : "Delete";
-  }
-  if (_v2SharedActsRow && _v2SharedActsRow !== row) {
-    _v2SharedActsRow.classList.remove("is-acts-hover");
-  }
-  const delInfo = getSessionDeletedInfo(node.path);
-  if (el.children[0]) el.children[0].classList.toggle("hidden", !(node.is_dir && !node.link_kind));
-  if (el.children[1]) el.children[1].classList.toggle("hidden", !node.is_dir);
-  if (el.children[3]) el.children[3].classList.toggle("hidden", !!delInfo);
-  const rowRect = row.getBoundingClientRect();
-  const wrapRect = wrapEl.getBoundingClientRect();
-  const y = Math.round(rowRect.top - wrapRect.top + wrapEl.scrollTop + 2);
-  const wrapRightEdge =
-    wrapRect.left +
-    (wrapEl.clientLeft || 0) +
-    (wrapEl.clientWidth > 0 ? wrapEl.clientWidth : wrapRect.width);
-  const deltaEl = row.querySelector(".node-delta");
-  const deltaRect = deltaEl ? deltaEl.getBoundingClientRect() : null;
-  const rightOffset =
-    deltaRect && deltaRect.width > 0
-      ? Math.max(0, Math.round(wrapRightEdge - deltaRect.left + 4))
-      : Math.max(112, Math.round(112 + (wrapRightEdge - rowRect.right)));
-  el.style.setProperty("--act-y", `${y}px`);
-  el.style.setProperty("--act-right", `${rightOffset}px`);
-  el.classList.toggle("is-selected-row", row.classList.contains("is-selected"));
-  el.classList.add("is-visible");
-  row.classList.add("is-acts-hover");
-  _v2SharedActsRow = row;
-  _v2SharedActsNode = node;
-}
-
-if (typeof window !== "undefined") {
-  window.attachSharedRowActions = attachSharedRowActions;
-  window.scheduleShowSharedRowActions = scheduleShowSharedRowActions;
-  window.scheduleHideSharedRowActions = scheduleHideSharedRowActions;
-  window.detachSharedRowActions = detachSharedRowActions;
-  window.getSharedRowActionsRow = getSharedRowActionsRow;
-}
-
 function _ensureTreeWrapDelegation() {
   const wrap = $("#treeWrap");
   if (!wrap || wrap.dataset.v2TreeDelegated === "1") return;
   wrap.dataset.v2TreeDelegated = "1";
 
   wrap.addEventListener("click", (e) => {
-    if (e.target && e.target.closest && e.target.closest(".v2-row-actions")) return;
     const row = e.target && e.target.closest ? e.target.closest(".node") : null;
     if (!row || !wrap.contains(row)) return;
     const node =
@@ -2605,16 +2346,26 @@ function _ensureTreeWrapDelegation() {
   });
 
   wrap.addEventListener("keydown", (e) => {
-    if (e.key !== "Tab" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (isTreeMultiSelectMode()) return;
-    if (e.target && e.target.closest && e.target.closest("#v2SharedRowActions")) return;
-    const row = e.target && e.target.closest ? e.target.closest(".node") : null;
-    if (!row || !wrap.contains(row)) return;
-    if (!_v2SharedActsEl || !_v2SharedActsEl.classList.contains("is-visible") || _v2SharedActsRow !== row) return;
-    const btns = _getVisibleSharedActionButtons(_v2SharedActsEl);
-    if (!btns.length) return;
+    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+    const row = e.target.closest(".node");
+    if (!row?._v2Node) return;
     e.preventDefault();
-    btns[0].focus();
+    const rect = row.getBoundingClientRect();
+    openCtxMenu({ clientX: rect.left + 32, clientY: rect.bottom }, row._v2Node);
+    $("#ctxMenu .ctx-item:not(.hidden):not(.ctx-skipped-hide)")?.focus();
+  });
+  const menu = $("#ctxMenu");
+  for (const item of menu.querySelectorAll(".ctx-item")) item.tabIndex = -1;
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      e.target.click();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const items = [...menu.querySelectorAll(".ctx-item")].filter(item => item.offsetWidth);
+      const next = items.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1);
+      items[(next + items.length) % items.length]?.focus();
+    }
   });
 }
 
@@ -2783,35 +2534,6 @@ function collapseAllTree() {
   if (wrap) wrap.scrollTop = 0;
   if (window.WsmcTreeEnhancer && typeof window.WsmcTreeEnhancer.onCollapsed === "function") {
     window.WsmcTreeEnhancer.onCollapsed();
-  }
-}
-
-/** 折叠某目录节点及其子树内所有已展开目录（仅隐藏展开态，不卸载已加载子节点）。 */
-function collapseNodeSubtree(path) {
-  const esc = cssEscapeAttr(path);
-  const groups = new Set();
-  _allTreeNodes(`[data-path="${esc}"]`).forEach((row) => {
-    const grp = row.closest(".node-group");
-    if (grp) groups.add(grp);
-  });
-  for (const group of groups) {
-    group.classList.remove("is-open-group");
-    for (const g of group.querySelectorAll(".node-group.is-open-group")) {
-      g.classList.remove("is-open-group");
-    }
-    for (const ch of group.querySelectorAll(".children")) {
-      _resetChildrenAnimState(ch);
-    }
-    for (const tw of group.querySelectorAll(".twisty.open")) {
-      tw.classList.remove("open");
-    }
-    for (const r of group.querySelectorAll(".node.expanded, .node.is-open")) {
-      r.classList.remove("expanded", "is-open");
-      if (r.dataset.path != null) markPathOpen(r.dataset.path, false);
-    }
-  }
-  if (window.WsmcTreeEnhancer && typeof window.WsmcTreeEnhancer.onCollapsed === "function") {
-    window.WsmcTreeEnhancer.onCollapsed(path);
   }
 }
 
@@ -3598,8 +3320,8 @@ function openCtxMenu(e, node) {
     el.classList.toggle("ctx-skipped-hide", isSkipped && el.dataset.cmd !== "reveal");
   });
   if (!isSkipped) {
-    const collapse = menu.querySelector('[data-cmd="collapse"]');
-    if (collapse) collapse.classList.toggle("hidden", !(node && node.is_dir && node.has_children));
+    const remove = menu.querySelector('[data-cmd="delete"]');
+    remove.classList.toggle("hidden", !!getSessionDeletedInfo(node.path));
     const migrate = menu.querySelector('[data-cmd="migrate"]');
     if (migrate) {
       // 只有普通目录可迁移；链接本身已经是目录链接，迁移没有意义
@@ -3668,8 +3390,6 @@ async function ctxCommand(cmd) {
     const p = fullPath(state.compareRoot, node.path);
     if (await copyText(p)) toast(t("copied", p));
     else toastWarn(t("copyFailed"));
-  } else if (cmd === "collapse") {
-    collapseNodeSubtree(node.path);
   } else if (cmd === "migrate") {
     const abs = fullPath(state.compareRoot, node.path);
     if (typeof openMigrateTab === "function") {

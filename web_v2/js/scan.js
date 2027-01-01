@@ -391,9 +391,6 @@ function hideScanOverlay() {
 /** 处理来自 Python 的事件推送。 */
 function onPyEvent(event, payload) {
   switch (event) {
-    case "update-available":
-      markUpdateAvailable();
-      break;
     case "confirm-close-window":
       if (typeof openCloseChoiceDialog === "function") openCloseChoiceDialog();
       break;
@@ -523,8 +520,10 @@ function onPyEvent(event, payload) {
       }
       loadSnapshots().then(() => {
         const path = payload.snapshot && payload.snapshot.path;
-        // 新快照自动选作「当前」，方便紧接着对比。
-        if (path) selectSnapshot("new", path);
+        // 只有用户主动选择两份快照时才对比。后台任务也不应切走正在浏览的树。
+        if (path && payload.source !== "schedule" && !state.compared && !state.comparing) {
+          browseSnapshot(path);
+        }
         // 侧栏对应项缓慢闪烁约 2.4 秒，提示刚生成的记录
         if (path) flashSnapshot(path, 2500);
       });

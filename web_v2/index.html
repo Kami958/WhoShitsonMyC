@@ -111,16 +111,22 @@
       <div class="side-section">
         <div class="side-group">
           <span data-i18n="snapRecords">快照记录</span>
-          <div class="side-group-actions">
-            <button id="newFolderBtn" class="rd-icon-btn" type="button" data-i18n-title="folderNewTitle" title="新建文件夹以归纳快照" aria-label="New folder">
-              <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0 1 14 5.6v6.2a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z"/><path d="M8 6.8v3.6M6.2 8.6h3.6"/></svg>
-            </button>
-            <button id="snapSortMenuBtn" class="rd-icon-btn" type="button" data-i18n-title="snapSortTitle" title="快照排序" aria-haspopup="menu" aria-expanded="false">
-              <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h7M2.5 8h5M2.5 12h3M12 3v10m0 0-2-2m2 2 2-2"/></svg>
-            </button>
+          <button type="button" id="snapshotActionsBtn" class="rd-icon-btn more-btn" popovertarget="snapshotActions" data-tip-key="moreActions" data-i18n-aria-label="moreActions">•••</button>
+          <div id="snapshotActions" popover class="action-menu">
+            <button type="button" id="newFolderBtn"><span data-i18n="snapNewGroup"></span></button>
+            <button type="button" id="snapSortMenuBtn"><span data-i18n="snapSortTitle"></span></button>
+            <hr>
+            <button type="button" id="refreshSnapsBtn"><span data-i18n="refresh"></span></button>
+            <button type="button" id="importSnapsBtn"><span data-i18n="snapImport"></span></button>
+            <button type="button" id="openDirBtn"><span data-i18n="openDirTitle"></span></button>
+            <hr>
+            <button type="button" id="scheduleBtn"><span data-i18n="scheduleBtn"></span></button>
+            <button type="button" id="dirWatchBtn"><span data-i18n="dirWatchBtn"></span><span id="dirWatchBtnDot" class="side-watch-dot hidden" aria-hidden="true"></span></button>
+            <button type="button" id="toolRailToggle"><span data-i18n="treeTools"></span><span id="toolPendingPill" class="rd-badge rd-badge-grow hidden" aria-hidden="true"></span></button>
           </div>
         </div>
         <div id="snapSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="snapSortMenuBtn"></div>
+        <div id="snapshotMenu" class="action-menu" popover></div>
         <div id="snapshotList" class="snapshot-list">
           <div id="bootSkeleton" class="boot-skeleton" aria-hidden="true" inert data-boot-skeleton="1">
             <div class="snap-skeleton">
@@ -199,52 +205,11 @@
         </div>
       </div>
 
-      <!-- 2 行清爽现代底栏（1:1 对齐 .rd-side-foot） -->
       <div class="side-foot">
-        <div class="side-foot-row">
-          <div class="side-foot-group" role="toolbar" data-i18n-title="snapToolsTitle" title="快照目录与导入">
-            <button id="openDirBtn" class="rd-icon-btn" type="button" data-i18n-title="openDirTitle" title="打开快照存放目录" aria-label="Open folder">
-              <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0 1 14 5.6v6.2a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z"/></svg>
-            </button>
-            <button id="refreshSnapsBtn" class="rd-icon-btn" type="button" data-i18n-title="refreshSnapsTitle" title="刷新快照列表" aria-label="Refresh">
-              <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.4M13 2.8v2.8h-2.8"/></svg>
-            </button>
-            <button id="importSnapsBtn" class="rd-icon-btn" type="button" data-i18n-title="importSnapsTitle" title="导入外部快照文件" aria-label="Import snapshots">
-              <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V2.8M5.2 5.4 8 2.6l2.8 2.8M3 12.8h10"/></svg>
-            </button>
-          </div>
-          <div class="side-foot-group">
-            <button id="settingsBtn" class="rd-icon-btn" type="button" data-i18n-title="settingsTitle" data-i18n-aria-label="settings" title="扫描与应用选项" aria-label="设置">
+        <button id="settingsBtn" class="btn-plain" type="button">
               <svg class="rd-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
-            </button>
-            <button id="scheduleBtn" class="rd-icon-btn" type="button" data-i18n-title="scheduleBtnTitle" data-i18n-aria-label="scheduleBtn" title="管理自动扫描任务" aria-label="定时">
-              <svg class="rd-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg>
-            </button>
-            <button id="dirWatchBtn" class="rd-icon-btn" type="button" data-i18n-title="dirWatchBtnTitle" data-i18n-aria-label="dirWatchBtn" title="后台目录监控与写入进程追踪" aria-label="目录监控">
-              <svg class="rd-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 7L9 5l-3 7H2"/></svg>
-              <span id="dirWatchBtnDot" class="side-watch-dot hidden" aria-hidden="true"></span>
-            </button>
-          </div>
-        </div>
-        <div class="side-foot-links">
-          <button id="langToggle" class="btn-plain" type="button" data-i18n-title="langTitle" title="切换语言 / Switch language">中 / EN</button>
-          <button id="themeToggle" class="btn-plain theme-toggle-btn" type="button" data-i18n-title="themeTitle" title="切换暗色/浅色">
-            <svg class="theme-icon theme-icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-              <circle cx="8" cy="8" r="3"/>
-              <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
-            </svg>
-            <svg class="theme-icon theme-icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-              <path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/>
-            </svg>
-            <span class="theme-toggle-label">浅色</span>
-          </button>
-          <button id="githubBtn" class="btn-plain github-btn" type="button" data-i18n-title="githubStarTitle" title="在 GitHub 上 Star 本项目">
-            <svg class="github-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-              <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
-            </svg>
-            <span data-i18n="githubStar">Star</span>
-          </button>
-        </div>
+          <span data-i18n="settings">设置</span>
+        </button>
       </div>
       <div id="sidebarResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" data-i18n-title="sidebarResizeTitle" title="拖动可调整侧栏宽度"></div>
     </aside>
@@ -252,34 +217,30 @@
     <!-- 中央内嵌圆角纯白工作画布（1:1 对齐 .rd-workspace） -->
     <main class="main">
       <!-- 一体化双槽位对比栏 -->
-      <div class="comparebar">
+      <div class="comparebar hidden">
         <div class="v2-slot-pair">
           <div class="pick pick-old" id="pickOld" role="button" tabindex="0">
-            <span class="pick-role old-c" data-i18n="pickOldLabel">基准</span>
+            <span class="pick-role old-c" data-i18n-aria-label="pickOldLabel">A</span>
             <div class="pick-inner">
-              <span class="pick-value" data-role="old-value" data-i18n="pickPlaceholder">点击选择</span>
+              <span class="pick-value" data-role="old-value"></span>
+              <span class="pick-time"></span>
             </div>
             <svg class="pick-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
           </div>
-          <button id="swapBtn" class="btn-plain swap" type="button" data-i18n-title="swapTitle" title="交换基准与当前" disabled>
+          <button id="swapBtn" class="btn-plain swap" type="button" data-tip-key="swapTitle" data-i18n-aria-label="swapTitle" disabled>
             <svg class="rd-svg" style="width:13px;height:13px;" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h10M10.2 2.8 13 5.5l-2.8 2.7M13 10.5H3M5.8 7.8 3 10.5l2.8 2.7"/></svg>
           </button>
           <div class="pick pick-new" id="pickNew" role="button" tabindex="0">
-            <span class="pick-role new-c" data-i18n="pickNewLabel">当前</span>
+            <span class="pick-role new-c" data-i18n-aria-label="pickNewLabel">B</span>
             <div class="pick-inner">
-              <span class="pick-value" data-role="new-value" data-i18n="pickPlaceholder">点击选择</span>
+              <span class="pick-value" data-role="new-value"></span>
+              <span class="pick-time"></span>
             </div>
             <svg class="pick-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
           </div>
         </div>
         <div class="comparebar-actions">
-          <button id="compareBtn" class="btn-primary compare-btn" type="button" data-i18n="compare" disabled>对比</button>
-          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n="clearPick" data-i18n-title="clearPickTitle" title="清空基准与当前的选择" disabled>清空</button>
-          <button id="toolRailToggle" class="tool-rail-toggle" type="button" aria-expanded="false" aria-controls="toolPanel">
-            <span data-i18n="toolRailBtn">工具栏</span>
-            <span id="toolPendingPill" class="rd-badge rd-badge-grow hidden" aria-hidden="true"></span>
-            <span class="tool-rail-chevron" aria-hidden="true" style="display:none;"></span>
-          </button>
+          <button id="clearPickBtn" class="btn-plain" type="button" data-tip-key="exitComparison" data-i18n-aria-label="exitComparison" disabled>✕</button>
         </div>
       </div>
       <div id="compareBusy" class="compare-busy hidden" aria-live="polite"></div>
@@ -288,41 +249,30 @@
       <div id="summaryBar" class="summary-bar hidden">
         <span class="summary-caption" data-i18n="totalChange">总变化</span>
         <span id="summaryDelta" class="summary-delta"></span>
-        <span id="sizeSourceHint" class="size-source-hint hidden"></span>
-        <span id="browseModeHint" class="browse-mode-hint hidden" data-i18n="browseModeHint">占用浏览</span>
+        <span id="sizeSourceHint" tabindex="0" class="size-source-hint hidden"></span>
         <div id="activeFilterPills" class="rd-active-filter-pills"></div>
         <span class="spacer"></span>
         <div class="summary-icon-tools">
           <div id="treeSearchWrap" class="tree-search-wrap">
-            <button id="treeSearchToggle" class="rd-icon-btn tree-search-toggle" type="button" data-i18n-title="treeSearchOpenTitle" title="搜索名称或路径" aria-expanded="false">
+            <button id="treeSearchToggle" class="rd-icon-btn tree-search-toggle" type="button" data-tip-key="treeSearchOpenTitle" data-i18n-aria-label="treeSearchOpenTitle" aria-expanded="false">
               <svg class="rd-svg" style="width:13px;height:13px;color:var(--text-muted);" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
             </button>
             <input id="treeSearchInput" class="tree-search-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="treeSearchPlaceholder" placeholder="搜索名称或路径" />
-            <button id="treeSearchClear" class="btn-plain tree-search-clear hidden" type="button" data-i18n-title="treeSearchClearTitle" title="清除搜索">✕</button>
+            <button id="treeSearchClear" class="btn-plain tree-search-clear hidden" type="button" data-tip-key="treeSearchClearTitle" data-i18n-aria-label="treeSearchClearTitle">✕</button>
           </div>
-          <button id="treeMultiSelectBtn" class="rd-icon-btn" type="button" data-i18n-title="treeMultiSelectTitle" title="多选" aria-pressed="false">
-            <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><path d="m9.5 11.4 1.3 1.3 2.7-2.8"/></svg>
-          </button>
-          <button id="sortMenuBtn" class="rd-icon-btn" type="button" data-i18n-title="sortSelTitle" title="排序方式" aria-haspopup="menu" aria-expanded="false">
-            <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h7M2.5 8h5M2.5 12h3M12 3v10m0 0-2-2m2 2 2-2"/></svg>
-            <span class="rd-dot-badge hidden" aria-hidden="true"></span>
-          </button>
-          <button id="filterMenuBtn" class="rd-icon-btn" type="button" data-i18n-title="filterTitle" title="筛选变化方向、时间与变化量" aria-haspopup="menu" aria-expanded="false">
-            <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3h11.6L9.5 8.1v4.2l-3 1.4V8.1L2.2 3Z"/></svg>
-            <span class="rd-dot-badge hidden" aria-hidden="true"></span>
-          </button>
-          <button id="gotoPathBtn" class="rd-icon-btn" type="button" data-i18n-title="gotoPathBtnTitle" title="跳转到路径">
-            <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 14s4.5-4.2 4.5-7.8a4.5 4.5 0 1 0-9 0C3.5 9.8 8 14 8 14Z"/><circle cx="8" cy="6.2" r="1.5"/></svg>
-          </button>
-          <button id="collapseAllBtn" class="rd-icon-btn" type="button" data-i18n-title="collapseAllTitle" title="收起到顶层">
-            <svg class="rd-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 4-4 4 4M4 12l4-4 4 4"/></svg>
-          </button>
+          <button type="button" id="treeActionsBtn" class="rd-icon-btn more-btn" popovertarget="treeActions" data-tip-key="moreActions" data-i18n-aria-label="moreActions">•••</button>
+          <div id="treeActions" popover class="action-menu">
+            <button type="button" id="sortMenuBtn"><span data-i18n="sortSelTitle"></span></button>
+            <button type="button" id="filterMenuBtn"><span data-i18n="treeFilter"></span></button>
+            <button type="button" id="treeMultiSelectBtn"><span data-i18n="treeMultiSelectTitle"></span></button>
+            <button type="button" id="gotoPathBtn"><span data-i18n="gotoPathBtnTitle"></span><kbd>Ctrl+L</kbd></button>
+            <button type="button" id="collapseAllBtn"><span data-i18n="collapseAllTitle"></span></button>
+            <hr>
+            <button type="button" id="treeToolsBtn"><span data-i18n="treeTools"></span></button>
+          </div>
         </div>
       </div>
 
-      <div id="sizeFallbackRow" class="size-fallback-row hidden">
-        <span id="sizeFallbackNote" class="size-fallback-note"></span>
-      </div>
       <div id="sortMenu" class="icon-menu hidden" role="menu" aria-labelledby="sortMenuBtn"></div>
       <div id="filterMenu" class="icon-menu hidden" role="menu" aria-labelledby="filterMenuBtn"></div>
       <div id="skipWarn" class="skip-warn hidden"></div>
@@ -364,7 +314,7 @@
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
           </div>
           <p class="empty-title" data-i18n="emptyTitle">磁盘空间对比</p>
-          <p class="empty-hint" data-i18n="emptyHint">先扫描目录保存快照，空间变化后再扫同一目录，选两份快照对比即可</p>
+          <p class="empty-hint" data-i18n="browseHint">单击快照查看占用，按住 Ctrl 单击另一份快照对比变化。</p>
         </div>
         <div id="v2DrillBar" class="v2-drill-bar hidden"></div>
         <div id="v2StickyBar" class="v2-sticky-bar hidden"></div>
@@ -387,8 +337,8 @@
       <aside id="toolPanel" class="tool-panel hidden" aria-label="tools">
         <div class="tool-head">
           <div class="tool-tabs" role="tablist">
-            <button type="button" class="tool-tab active" role="tab" aria-selected="true" data-tool-tab="link" data-i18n="linkTab">目录迁移</button>
-            <button type="button" class="tool-tab" role="tab" aria-selected="false" data-tool-tab="pending" data-i18n="pendingTab">待删除</button>
+            <button type="button" class="tool-tab active" role="tab" aria-selected="true" data-tool-tab="pending" data-i18n="pendingTab">待删除</button>
+            <button type="button" class="tool-tab" role="tab" aria-selected="false" data-tool-tab="link" data-i18n="linkTab">目录迁移</button>
           </div>
           <button id="toolCloseBtn" class="btn-plain settings-close" type="button" data-i18n-title="toolClose" title="关闭">✕</button>
         </div>
@@ -456,7 +406,6 @@
           </div>
         </div>
         <div id="linkPanel" class="tool-pane hidden" data-tool-pane="link" role="tabpanel" aria-label="Links">
-          <p class="link-experimental rd-banner is-warn" data-i18n="linkExperimental">实验性功能，请注意数据安全</p>
           <div class="link-tabs-bar" role="tablist" aria-label="目录迁移视图">
             <button id="linkViewList" class="link-view-tab active" type="button" role="tab" aria-selected="true" data-i18n="linkViewList">迁移列表</button>
             <button id="linkViewQueue" class="link-view-tab" type="button" role="tab" aria-selected="false">
@@ -571,6 +520,7 @@
               <button id="migrateFormCloseBtn" class="btn-plain settings-close" type="button"
                       data-i18n-title="linkBackList" title="返回迁移列表">✕</button>
             </div>
+          <p class="link-experimental rd-banner is-warn" data-i18n="linkExperimental">实验性功能，请注意数据安全</p>
             <p class="migrate-intro" data-i18n="migrateIntro">使用 Windows 的目录链接功能把目录整体迁移到另一个位置，但仍在访问路径留有入口，不影响其他程序访问这个目录</p>
             <div class="migrate-field">
               <label for="migrateSourceInput" class="migrate-label" data-i18n="migrateSource">访问路径</label>
@@ -628,6 +578,10 @@
 
   <!-- 树节点右键菜单 -->
   <div id="ctxMenu" class="ctx-menu hidden" role="menu">
+    <div class="ctx-item ctx-danger" data-cmd="delete" role="menuitem">
+      <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6.2 2.5h3.6M5.2 4.5l.5 8.2a1 1 0 0 0 1 .9h2.6a1 1 0 0 0 1-.9l.5-8.2"/></svg>
+      <span class="ctx-label" data-i18n="ctxDelete">加入待删除</span>
+    </div>
     <div class="ctx-item" data-cmd="reveal" role="menuitem">
       <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.4h4.7A1.5 1.5 0 0 1 14 5.9v5.6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
       <span class="ctx-label" data-i18n="ctxReveal">在资源管理器中打开</span>
@@ -636,9 +590,9 @@
       <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>
       <span class="ctx-label" data-i18n="ctxCopy">复制完整路径</span>
     </div>
-    <div class="ctx-item" data-cmd="collapse" role="menuitem">
-      <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h10M4.5 9.5 8 6l3.5 3.5M8 6v7"/></svg>
-      <span class="ctx-label" data-i18n="ctxCollapse">折叠该目录</span>
+    <div class="ctx-item ctx-danger hidden" data-cmd="delete-selected" role="menuitem">
+      <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h9M5.5 2.5h3M4.5 4.5l.4 8a1 1 0 0 0 1 .9h2.2a1 1 0 0 0 1-.9l.4-8"/><path d="M11.8 8.2h2.7m0 0-1-1m1 1-1 1"/></svg>
+      <span class="ctx-label" data-i18n="ctxDeleteSelected">将选中项加入待删除</span>
     </div>
     <div class="ctx-sep" role="separator"></div>
     <div class="ctx-item" data-cmd="migrate" role="menuitem">
@@ -652,15 +606,6 @@
     <div class="ctx-item" data-cmd="dir-watch" role="menuitem">
       <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.8"/></svg>
       <span class="ctx-label" data-i18n="ctxDirWatch">监控此目录</span>
-    </div>
-    <div class="ctx-sep" role="separator"></div>
-    <div class="ctx-item ctx-danger" data-cmd="delete" role="menuitem">
-      <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6.2 2.5h3.6M5.2 4.5l.5 8.2a1 1 0 0 0 1 .9h2.6a1 1 0 0 0 1-.9l.5-8.2"/></svg>
-      <span class="ctx-label" data-i18n="ctxDelete">加入待删除</span>
-    </div>
-    <div class="ctx-item ctx-danger hidden" data-cmd="delete-selected" role="menuitem">
-      <svg class="ctx-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h9M5.5 2.5h3M4.5 4.5l.4 8a1 1 0 0 0 1 .9h2.2a1 1 0 0 0 1-.9l.4-8"/><path d="M11.8 8.2h2.7m0 0-1-1m1 1-1 1"/></svg>
-      <span class="ctx-label" data-i18n="ctxDeleteSelected">将选中项加入待删除</span>
     </div>
   </div>
 
@@ -1463,6 +1408,12 @@
               <input id="uiCustomTitlebarChk" type="checkbox" class="rd-switch" checked />
             </div>
             <p class="settings-help-panel hidden" data-help-panel="uiCustomTb" data-i18n="uiCustomTbHelp">开启后使用与主题融为一体的自绘标题栏（支持拖拽与贴边分屏）；关闭则恢复 Windows 原生标题栏</p>
+          </div>
+          <div class="rd-set-item">
+            <div class="rd-set-row">
+              <span data-i18n="langTitle"></span>
+          <button id="langToggle" class="btn-plain" type="button" data-i18n-title="langTitle" title="切换语言 / Switch language">中 / EN</button>
+            </div>
           </div>
 
           <div class="rd-set-item">
@@ -2650,6 +2601,8 @@
   <script src="js/ui/number_enhancer.js?v=2.1.0"></script>
   <script src="js/ui/tree_enhancer.js?v=2.1.0"></script>
   <script src="js/ui/appearance_panel.js?v=2.1.0"></script>
+  <script src="js/ui/tooltip.js?v=2.1.0"></script>
+  <script src="js/menus.js?v=2.1.0"></script>
   <script src="js/theme.js?v=2.1.0"></script>
   <script src="js/snapshots.js?v=2.1.0"></script>
   <script src="js/pick.js?v=2.1.0"></script>

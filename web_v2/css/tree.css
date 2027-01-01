@@ -43,7 +43,7 @@
 }
 .node.dir { cursor: pointer; }
 
-.node:is(:hover, .is-acts-hover) {
+.node:hover {
   --row-bg-cur: var(--row-hover-solid);
   background: var(--row-bg-cur);
 }
@@ -53,7 +53,7 @@
   background: var(--row-bg-cur) !important;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
 }
-.node.is-selected:is(:hover, .is-acts-hover) {
+.node.is-selected:hover {
   --row-bg-cur: color-mix(in srgb, var(--accent) 21%, var(--bg));
   background: var(--row-bg-cur) !important;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 44%, transparent);
@@ -180,67 +180,6 @@ html[data-on-accent="dark"] .tree.is-multi-mode .node.is-selected::before {
 
 .node-fill { flex: 1 1 12px; min-width: 12px; }
 
-/* 悬停覆盖在红绿占比条上方且右缘对齐的单实例浮层操作按钮组（挂在 #treeWrap，零树内 DOM 插拔） */
-.v2-row-actions {
-  --row-bg-cur: var(--row-hover-solid);
-  position: absolute;
-  right: var(--act-right, 118px);
-  top: 0;
-  height: 32px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding-left: 28px;
-  padding-right: 4px;
-  background: linear-gradient(90deg, transparent 0%, var(--row-bg-cur) 24px, var(--row-bg-cur) 100%);
-  opacity: 0;
-  transform: translate3d(6px, var(--act-y, -9999px), 0);
-  pointer-events: none;
-  contain: layout style;
-  transition: opacity 120ms ease, transform calc(160ms * var(--mp-scale)) var(--ease-out-cubic);
-}
-.v2-row-actions.is-selected-row {
-  --row-bg-cur: color-mix(in srgb, var(--accent) 21%, var(--bg));
-}
-.v2-row-actions.is-visible {
-  opacity: 1;
-  transform: translate3d(0, var(--act-y, 0px), 0);
-  pointer-events: auto;
-}
-@media (prefers-reduced-motion: reduce) {
-  .v2-row-actions { transition: none; }
-}
-.tree-wrap:not(.is-multi-mode) .node:is(:hover, :focus-within, .is-acts-hover) .node-bar {
-  opacity: 0 !important;
-}
-.tree-wrap.is-multi-mode .v2-row-actions {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-
-.v2-mini-act {
-  appearance: none;
-  border: 1px solid var(--border-strong);
-  background: var(--bg);
-  color: var(--text-dim);
-  border-radius: 5px;
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  box-shadow: var(--v2-shadow-sm);
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
-}
-.v2-mini-act:hover { border-color: var(--accent); color: var(--accent); }
-.v2-mini-act.is-danger:hover {
-  border-color: var(--grow);
-  color: var(--grow);
-  background: color-mix(in srgb, var(--grow) 8%, var(--bg));
-}
 
 .node-bar {
   margin-left: auto;

@@ -166,19 +166,6 @@
     const nameNode = rowEl && rowEl.querySelector(".node-name");
     if (!nameNode) return false;
     if (nameNode.scrollWidth > nameNode.clientWidth + 1) return true;
-    const acts = document.getElementById("v2SharedRowActions") || rowEl.querySelector(".v2-row-actions");
-    if (acts && acts.classList.contains("is-visible") && !rowEl.closest(".is-multi-mode")) {
-      const actRect = acts.getBoundingClientRect();
-      if (actRect.width > 8) {
-        const coveredLimit = actRect.left + 20; // 左侧 24px 羽化渐变过渡区留出安全余量
-        let rightEdge = nameNode.getBoundingClientRect().right;
-        rowEl.querySelectorAll(".node-tag").forEach((tag) => {
-          const tr = tag.getBoundingClientRect();
-          if (tr.width > 0 && tr.right > rightEdge) rightEdge = tr.right;
-        });
-        if (rightEdge > coveredLimit) return true;
-      }
-    }
     return false;
   }
 
@@ -625,9 +612,6 @@
       const targetGrp = deepest && deepest.grp;
       if (!targetRow || !targetRow.isConnected || !targetGrp) return;
       const kids = targetGrp.querySelector(":scope > .children");
-      if (typeof global.detachSharedRowActions === "function") {
-        global.detachSharedRowActions();
-      }
       // 瞬时收起目标分支（跳过高度过渡，避免大分支折叠期间滚动条漂移/抽搐）
       if (kids) {
         if (kids._v2CloseTimer) {
@@ -792,9 +776,6 @@
     tree.style.display = active ? "none" : "";
     if (!active) return;
 
-    if (typeof global.detachSharedRowActions === "function") {
-      global.detachSharedRowActions();
-    }
     ensureMillerLeftDelegated(left);
 
     const rootPath = getCompareRoot() || "Root";
@@ -919,9 +900,6 @@
   }
 
   function applyTreeClasses() {
-    if (typeof global.detachSharedRowActions === "function") {
-      global.detachSharedRowActions();
-    }
     const tree = getTreeEl();
     if (!tree) return;
     tree.classList.remove(
@@ -976,12 +954,6 @@
   /* 双向平滑收起子目录（常规 ≤40 项走物理合拢，超大目录走零回流立即收起） */
   function collapseDirAnimated(group, row, children) {
     if (!children) return;
-    if (typeof global.detachSharedRowActions === "function") {
-      const activeRow = typeof global.getSharedRowActionsRow === "function" ? global.getSharedRowActionsRow() : null;
-      if (activeRow && children.contains(activeRow)) {
-        global.detachSharedRowActions();
-      }
-    }
     if (children._v2CloseTimer) {
       clearTimeout(children._v2CloseTimer);
       children._v2CloseTimer = 0;
@@ -1091,9 +1063,6 @@
   }
 
   function onCollapsed(collapsedPath) {
-    if (typeof global.detachSharedRowActions === "function") {
-      global.detachSharedRowActions();
-    }
     if (collapsedPath) {
       const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
       const cp = norm(collapsedPath);
@@ -1130,9 +1099,6 @@
   }
 
   function onCompareReset() {
-    if (typeof global.detachSharedRowActions === "function") {
-      global.detachSharedRowActions();
-    }
     _drillPath = "";
     _millerPath = "";
     _millerCollapsed = {};
@@ -1229,9 +1195,6 @@
       if (!isV2()) return;
       const row = e.target && e.target.closest ? e.target.closest(".node") : null;
       if (!row) return;
-      if (typeof global.scheduleShowSharedRowActions === "function") {
-        global.scheduleShowSharedRowActions(row);
-      }
       if (row !== _tipActiveRow) {
         scheduleShowNameTip(row);
       }
@@ -1240,35 +1203,21 @@
       const row = e.target && e.target.closest ? e.target.closest(".node") : null;
       if (!row) return;
       const rel = e.relatedTarget;
-      const acts = document.getElementById("v2SharedRowActions");
-      if (rel && (row.contains(rel) || (acts && acts.contains(rel)) || (_tipEl && _tipEl.contains(rel)))) return;
-      if (typeof global.scheduleHideSharedRowActions === "function") {
-        global.scheduleHideSharedRowActions();
-      }
+      if (rel && (row.contains(rel) || _tipEl?.contains(rel))) return;
       scheduleHideNameTip();
     });
     wrap.addEventListener("focusin", (e) => {
       if (!isV2()) return;
       const row = e.target && e.target.closest ? e.target.closest(".node") : null;
       if (!row) return;
-      if (typeof global.attachSharedRowActions === "function") {
-        global.attachSharedRowActions(row);
-      }
       if (row.matches(":focus-visible")) {
         showNameTipForRow(row);
       }
     });
     wrap.addEventListener("focusout", (e) => {
       const row = e.target && e.target.closest ? e.target.closest(".node") : null;
-      const acts = document.getElementById("v2SharedRowActions");
-      const fromActs = !!(acts && e.target && acts.contains(e.target));
-      if (!row && !fromActs) return;
       const rel = e.relatedTarget;
-      const curRow = row || (typeof global.getSharedRowActionsRow === "function" ? global.getSharedRowActionsRow() : null);
-      if (rel && ((curRow && curRow.contains(rel)) || (acts && acts.contains(rel)))) return;
-      if (typeof global.detachSharedRowActions === "function") {
-        global.detachSharedRowActions();
-      }
+      if (!row || row.contains(rel)) return;
       if (!rel || !(_tipEl && _tipEl.contains(rel))) {
         hideNameTip(false);
       }
@@ -1291,12 +1240,8 @@
       hideNameTip(false);
     });
 
-    // 真正滚动容器是 #treeWrap（捕获阶段同时覆盖左右分栏右侧滚动）：滚动时立刻收起气泡与浮层操作条
     wrap.addEventListener("scroll", () => {
       hideNameTip(true);
-      if (typeof global.detachSharedRowActions === "function") {
-        global.detachSharedRowActions();
-      }
       if (!supportsStickyBar()) return;
       if (_stickyRaf) return;
       _stickyRaf = requestAnimationFrame(() => {
@@ -1312,9 +1257,6 @@
     }
 
     global.addEventListener("resize", () => {
-      if (typeof global.detachSharedRowActions === "function") {
-        global.detachSharedRowActions();
-      }
       hideNameTip(true);
     }, { passive: true });
   }

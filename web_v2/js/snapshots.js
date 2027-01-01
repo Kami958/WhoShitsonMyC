@@ -1119,32 +1119,16 @@ function _ensureSnapshotListDragWired(list) {
       if (section) toggleFolderCollapsed(section.dataset.folder || "", section);
       return;
     }
-    const actEl = e.target && e.target.closest ? e.target.closest(".snap [data-act]") : null;
-    if (!actEl || !list.contains(actEl)) return;
-    const card = actEl.closest(".snap");
+    const card = e.target.closest(".snap");
     if (!card) return;
-    const path = card.dataset.path || "";
-    const s = _snapByNormPath.get(_normPath(path));
+    const s = _snapByNormPath.get(_normPath(card.dataset.path));
     if (!s) return;
-    const act = actEl.dataset.act;
-    if (act === "browse") {
-      e.stopPropagation();
-      if (typeof browseSnapshot === "function") browseSnapshot(s.path);
-    } else if (act === "old") {
-      selectSnapshot("old", s.path);
-    } else if (act === "new") {
-      selectSnapshot("new", s.path);
-    } else if (act === "note") {
-      e.stopPropagation();
-      editSnapshotNote(s);
-    } else if (act === "move") {
-      e.stopPropagation();
-      openMoveFolderDialog(s);
-    } else if (act === "del") {
-      deleteSnapshot(s.path);
-    } else if (act === "pin") {
-      e.stopPropagation();
-      toggleSnapshotPin(s.path);
+    const actEl = e.target.closest("[data-act]");
+    const act = actEl?.dataset.act;
+    if (act === "pin") toggleSnapshotPin(s.path);
+    else if (!act) {
+      if (e.ctrlKey || e.metaKey) compareWithA(s);
+      else browseSnapshot(s.path);
     } else if (act === "sched-history") {
       e.stopPropagation();
       const rid = Number(actEl.getAttribute("data-run-id"));
@@ -1154,7 +1138,27 @@ function _ensureSnapshotListDragWired(list) {
     }
   });
 
+  list.addEventListener("keydown", (e) => {
+    if (!e.target.matches(".snap")) return;
+    if (e.key === "F2") {
+      e.preventDefault();
+      editSnapshotNote(snapByPath(e.target.dataset.path));
+      return;
+    }
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      e.target.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: e.ctrlKey }));
+    }
+  });
+
   list.addEventListener("contextmenu", (e) => {
+    const card = e.target.closest(".snap");
+    if (card) {
+      e.preventDefault();
+      const s = _snapByNormPath.get(_normPath(card.dataset.path));
+      if (s) openSnapshotMenu(s, e);
+      return;
+    }
     const head = e.target && e.target.closest ? e.target.closest(".snap-folder-head") : null;
     if (!head || !list.contains(head)) return;
     const section = head.closest(".snap-folder");
@@ -1169,7 +1173,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-act, .snap-pin, .snap-note, a, input")
+        ? e.target.closest("button, a, input")
         : null;
     if (interactive) el.dataset.noDrag = "1";
     else delete el.dataset.noDrag;
@@ -1190,7 +1194,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-act, .snap-pin, .snap-note, a, input")
+        ? e.target.closest("button, a, input")
         : null;
     if (el.dataset.noDrag === "1" || interactive || _snapDropBusy) {
       delete el.dataset.noDrag;
@@ -1311,7 +1315,29 @@ function _getIncompatibleReason(s, oldSnap, newSnap) {
   return "";
 }
 
-/** 构建单条快照 DOM；展示顺序：路径 + 徽章右齐 → 时间与剩余空间 → 文件数与占用大小 → 备注 → 悬停快捷操作。 */
+function openSnapshotMenu(s, event) {
+  const menu = $("#snapshotMenu");
+  menu.replaceChildren();
+  const add = (label, run) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = t(label);
+    button.onclick = run;
+    menu.append(button);
+    return button;
+  };
+  if (snapByPath(state.oldPath) && !sameWinPath(s.path, state.oldPath) &&
+      !sameWinPath(s.path, state.newPath)) {
+    add("compareWithA", () => compareWithA(s));
+  }
+  add("editSnapNote", () => editSnapshotNote(s));
+  add("folderMove", () => openMoveFolderDialog(s));
+  add("snapshotDeleteTitle", () => deleteSnapshot(s.path)).className = "danger";
+  menu.showPopover();
+  positionActionMenu(menu, event.clientX + menu.offsetWidth, event.clientY);
+  menu.firstElementChild.focus();
+}
+
 function buildSnapEl(s, pins, oldSnap, newSnap) {
   const same = typeof sameWinPath === "function" ? sameWinPath : (a, b) => a === b;
   const isOld = !!(state.oldPath && same(s.path, state.oldPath));
@@ -1326,75 +1352,49 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
     (isOld ? " sel-old" : "") +
     (isNew ? " sel-new" : "") +
     (isFlash ? " snap-flash" : "") +
-    (isPinned ? " is-pinned" : "") +
-    (incompReason ? " is-incompatible" : "");
+    (isPinned ? " is-pinned" : "");
   el.dataset.path = s.path;
-  if (incompReason) el.title = incompReason;
   el.draggable = true;
-
-  const isBrowseThis = state.treeMode === "browse" && isOld && isNew;
-  const isZh = typeof LANG === "string" ? LANG !== "en" : true;
-  const role = isBrowseThis
-    ? `<span class="snap-role new-c">${isZh ? "浏览中" : "Viewing"}</span>`
-    : (isOld ? `<span class="snap-role old-c">${t("pickOldLabel")}</span>` : "") +
-      (isNew ? `<span class="snap-role new-c">${t("pickNewLabel")}</span>` : "");
-
-  const zipTag = s.compressed
-    ? `<span class="snap-zip" title="${escapeHtml(fmtBytes(s.file_size || 0))}">${t("tagCompressed")}</span>`
-    : "";
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.setAttribute("aria-pressed", String(isOld || isNew));
+  const role = isOld ? '<span class="snap-role old-c">A</span>'
+    : isNew ? '<span class="snap-role new-c">B</span>' : "";
   const rawRunId = Number(s.schedule_run_id);
   const schedRunId = Number.isInteger(rawRunId) && rawRunId > 0 ? rawRunId : 0;
   const legacyAuto = String(s.auto_source || s.trigger_kind || "").trim().toLowerCase();
   const autoTag = schedRunId > 0
-    ? `<button type="button" draggable="false" class="snap-auto-tag is-link" data-act="sched-history" data-run-id="${schedRunId}" title="${escapeHtml(t("snapAutoRunTitle", schedRunId))}">${escapeHtml(t("snapAutoRunTag", schedRunId))}</button>`
+    ? `<button type="button" draggable="false" class="snap-auto-tag is-link" data-act="sched-history" data-run-id="${schedRunId}" data-tip="${escapeHtml(t("snapAutoRunTitle", schedRunId))}">${escapeHtml(t("snapAutoRunTag", schedRunId))}</button>`
     : legacyAuto
-    ? `<span class="snap-auto-tag" title="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
+    ? `<span class="snap-auto-tag" data-tip="${escapeHtml(t("snapAutoLegacyTitle"))}">${escapeHtml(t("snapAutoLegacyTag"))}</span>`
     : "";
-  // 快照格式版本：做成与压缩标签同款的小徽章，结束右对齐、悬停只说明版本。
-  const verNum = Number(s.format_version) || 0;
-  const verTag = verNum > 0
-    ? `<span class="snap-ver" title="${escapeHtml(t("snapVersionTitle", verNum))}">v${verNum}</span>`
-    : "";
-  const noteText = (s.note || "").trim();
-  const noteLine = noteText
-    ? `<div class="snap-note" draggable="false" data-act="note" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(noteText)}</div>`
-    : `<div class="snap-note snap-note-empty" draggable="false" data-act="note" title="${escapeHtml(t("noteTitle"))}">${escapeHtml(t("notePlaceholder"))}</div>`;
-  // 顺序（1:1 对齐设计稿）：路径 + 徽章右齐 → 相对时间(短时间) + 剩余空间 → 文件数 + 占用大小 → 备注（最底）→ 悬停快捷操作
-  const fullTime = s.scanned_at ? fmtTime(s.scanned_at) : "";
-  const agoText = fmtAgo(s.scanned_at);
-  const shortTime = typeof fmtShortTime === "function" ? fmtShortTime(s.scanned_at) : fullTime;
-  const timeParts = [];
-  if (agoText) timeParts.push(escapeHtml(agoText));
-  if (shortTime) timeParts.push(`<span class="snap-short-time">(${escapeHtml(shortTime)})</span>`);
-  const timeTitleAttr = fullTime ? ` title="${escapeHtml(fullTime)}"` : "";
-  const freeText = s.free_size > 0
-    ? `${t("freeLabel")} ${fmtBytes(s.free_size)}`
-    : `${t("freeLabel")} ${t("freeUnknown")}`;
+  el.dataset.tip = [
+    s.note?.trim(), s.root, fmtTime(s.scanned_at),
+    t("filesN", (s.file_count || 0).toLocaleString()),
+    s.free_size > 0 && t("freeLabel") + " " + fmtBytes(s.free_size),
+    s.compressed && t("tagCompressed") + " " + fmtBytes(s.file_size || 0),
+    s.format_version && t("snapVersionTitle", s.format_version), incompReason,
+  ].filter(Boolean).join("\n");
   const pinTitle = t(isPinned ? "snapUnpinTitle" : "snapPinTitle");
   const pinBtn =
     `<button type="button" draggable="false" class="snap-pin${isPinned ? " is-on" : ""}" data-act="pin"` +
-    ` title="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
+    ` data-tip="${escapeHtml(pinTitle)}" aria-label="${escapeHtml(pinTitle)}"` +
     ` aria-pressed="${isPinned ? "true" : "false"}"></button>`;
   el.innerHTML = `
+    ${role}
+    <svg class="snap-drive" viewBox="0 0 24 24" stroke="currentColor" fill="none"
+         stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2.5 14 6 5.8A1.5 1.5 0 0 1 7.4 5h9.2a1.5 1.5 0 0 1 1.4.8l3.5 8.2"/>
+      <rect x="2.5" y="12.5" width="19" height="7" rx="2"/>
+      <path d="M6 16h.1M9 16h.1"/>
+    </svg>
     <div class="snap-root">
-      <span class="snap-root-path" title="${escapeHtml(s.root)}">${escapeHtml(s.root)}</span>
-      <span class="snap-root-side">${role}${autoTag}${zipTag}${verTag}${pinBtn}</span>
+      <span class="snap-root-path">${escapeHtml(snapshotTitle(s))}</span>
+      <span class="snap-size">${escapeHtml(fmtBytes(snapshotDisplaySize(s)))}</span>
     </div>
-    <div class="snap-time"${timeTitleAttr}>
-      <span class="snap-ago">${timeParts.join(" ")}</span>
-      <span class="snap-free">${escapeHtml(freeText)}</span>
-    </div>
-    <div class="snap-meta">
-      <span class="snap-files">${escapeHtml(t("filesN", (s.file_count || 0).toLocaleString()))}</span>
-      <span class="snap-size" title="${escapeHtml(t("snapSizeTitle"))}">${escapeHtml(`${t("usedLabel")} ${fmtBytes(snapshotDisplaySize(s))}`)}</span>
-    </div>
-    ${noteLine}
-    <div class="snap-acts">
-      <button type="button" draggable="false" class="snap-act old" data-act="old">${t("setAsBase")}</button>
-      <button type="button" draggable="false" class="snap-act new" data-act="new">${t("setAsCurrent")}</button>
-      <button type="button" draggable="false" class="snap-act browse" data-act="browse" title="${escapeHtml(t("browseSnapshotTitle"))}">${t("browseSnapshot")}</button>
-      <button type="button" draggable="false" class="snap-act move-btn" data-act="move">${t("folderMove")}</button>
-      <button type="button" draggable="false" class="snap-act del" data-act="del">${t("delete")}</button>
+    <div class="snap-time">
+      <span class="snap-ago">${fmtShortTime(s.scanned_at)}</span>
+      <span class="snap-root-side">${autoTag}${pinBtn}</span>
     </div>`;
   return { el, isFlash };
 }
@@ -1456,6 +1456,7 @@ function renderSnapshotList(opts) {
     return;
   }
   _lastSnapRenderSig = nextSig;
+  const focused = list.contains(document.activeElement) ? document.activeElement.closest(".snap")?.dataset.path : null;
   _resetSnapDragState();
   _snapByNormPath = new Map();
   list.innerHTML = "";
@@ -1468,6 +1469,7 @@ function renderSnapshotList(opts) {
   const oldSnap = state.oldPath ? findSnap(state.oldPath) : null;
   const newSnap = state.newPath ? findSnap(state.newPath) : null;
   let flashEl = null;
+  let focusEl = null;
   const frag = document.createDocumentFragment();
 
   for (const fname of sectionOrder) {
@@ -1482,7 +1484,7 @@ function renderSnapshotList(opts) {
 
     const head = document.createElement("div");
     head.className = "snap-folder-head";
-    const collapsed = isFolderCollapsed(fname);
+    const collapsed = folderNames.length > 0 && isFolderCollapsed(fname);
     const label =
       fname === ""
         ? t("folderUnfiled")
@@ -1493,7 +1495,7 @@ function renderSnapshotList(opts) {
         <span class="snap-folder-name">${escapeHtml(label)}</span>
         <span class="snap-folder-count">${escapeHtml(t("folderCount", items.length))}</span>
       </button>`;
-    section.appendChild(head);
+    if (folderNames.length) section.appendChild(head);
 
     const body = document.createElement("div");
     body.className = "snap-folder-body" + (collapsed ? " is-collapsed" : "");
@@ -1508,12 +1510,14 @@ function renderSnapshotList(opts) {
         const { el, isFlash } = buildSnapEl(s, pins, oldSnap, newSnap);
         body.appendChild(el);
         if (isFlash) flashEl = el;
+        if (focused && s.path === focused) focusEl = el;
       }
     }
     section.appendChild(body);
     frag.appendChild(section);
   }
   list.appendChild(frag);
+  focusEl?.focus({ preventScroll: true });
 
   if (flashEl) {
     try {
@@ -1975,7 +1979,6 @@ async function saveNoteDialog(raw) {
   closeNoteDialog();
   renderSnapshotList();
   updatePickers();
-  toast(t("noteSaving"));
 
   let res;
   try {
@@ -2091,18 +2094,11 @@ function resetCompareView() {
   }
   clearTreeSearch();
   $("#summaryBar").classList.add("hidden");
-  const fbRow = $("#sizeFallbackRow");
-  if (fbRow) fbRow.classList.add("hidden");
-  const fbNote = $("#sizeFallbackNote");
-  if (fbNote) {
-    fbNote.textContent = "";
-    fbNote.classList.add("hidden");
-  }
   const srcHint = $("#sizeSourceHint");
   if (srcHint) {
     srcHint.classList.add("hidden");
     srcHint.classList.remove("is-fallback");
-    srcHint.removeAttribute("title");
+    delete srcHint.dataset.tip;
   }
   const sortMenu = $("#sortMenu");
   if (sortMenu) sortMenu.classList.add("hidden");
