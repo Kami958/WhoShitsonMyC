@@ -10,6 +10,7 @@ const I18N = {
   zh: {
     newScan: "＋ 新建扫描",
     newScanClean: "新建扫描",
+    moreActions: "更多操作",
     toolRailBtn: "工具栏",
     snapRecords: "快照记录",
     snapSortTitle: "快照排序",
@@ -1481,6 +1482,7 @@ const I18N = {
   en: {
     newScan: "＋ New scan",
     newScanClean: "New Scan",
+    moreActions: "More actions",
     toolRailBtn: "Tools",
     snapRecords: "Snapshots",
     snapSortTitle: "Sort snapshots",

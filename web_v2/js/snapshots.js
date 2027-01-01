@@ -2091,13 +2091,6 @@ function resetCompareView() {
   }
   clearTreeSearch();
   $("#summaryBar").classList.add("hidden");
-  const fbRow = $("#sizeFallbackRow");
-  if (fbRow) fbRow.classList.add("hidden");
-  const fbNote = $("#sizeFallbackNote");
-  if (fbNote) {
-    fbNote.textContent = "";
-    fbNote.classList.add("hidden");
-  }
   const srcHint = $("#sizeSourceHint");
   if (srcHint) {
     srcHint.classList.add("hidden");

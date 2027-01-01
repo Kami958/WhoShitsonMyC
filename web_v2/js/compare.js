@@ -1631,7 +1631,8 @@ function openSummaryMenu(kind, anchor) {
   if (kind === "filter") _fillFilterMenu(menu);
   else _fillIconMenu(menu, cfg.options, cfg.current(), cfg.onPick);
 
-  const r = anchor.getBoundingClientRect();
+  const trigger = anchor.closest(".action-menu");
+  const r = (trigger ? document.getElementById(trigger.id + "Btn") : anchor).getBoundingClientRect();
   menu.classList.remove("hidden");
   // 先显示再量宽，贴按钮右对齐，避免溢出视口
   const mw = menu.offsetWidth || 180;
@@ -1649,22 +1650,15 @@ function renderSummary(summary) {
 
   const cap = document.querySelector("#summaryBar .summary-caption");
   const dEl = $("#summaryDelta");
-  const browseHint = $("#browseModeHint");
   const srcHint = $("#sizeSourceHint");
-  const fbNote = $("#sizeFallbackNote");
-  const fbRow = $("#sizeFallbackRow");
-
-  // 取数口径标签：只写口径词；旧快照回落到逻辑占用时，标签转为警告色，
-  // 说明另起一行，不塞进标签。
-  const source = (summary && summary.size_source) || "actual";
+  const source = summary?.size_source || "actual";
+  let fallbackText = "";
   const fallback = !!(summary && summary.size_fallback);
   if (srcHint) {
     srcHint.textContent =
       source === "actual" ? t("sizeSourceActual") : t("sizeSourceLogical");
     srcHint.classList.remove("hidden");
     srcHint.classList.toggle("is-fallback", fallback);
-  }
-  if (fbNote) {
     if (fallback) {
       // 哪一侧没有数据要说清楚：只有基准侧旧、只有当前侧旧、两侧都旧，
       // 说法不同。后端已按侧给出原因，这里不再用合并后的单一原因。
@@ -1694,9 +1688,9 @@ function renderSummary(summary) {
         const bothWhy = sides.some((s) => s.why !== "unrecorded")
           ? t("sizeFallbackWhyVersion")
           : t("sizeFallbackWhyUnrecorded");
-        fbNote.textContent = t("sizeFallbackBoth", bothWhy);
+        fallbackText = t("sizeFallbackBoth", bothWhy);
       } else if (sides.length === 1) {
-        fbNote.textContent = t(
+        fallbackText = t(
           "sizeFallbackOne",
           sides[0].who,
           whyKey(sides[0].why)
@@ -1705,24 +1699,16 @@ function renderSummary(summary) {
         // 后端没给出分侧结果时只说明原因，不猜是哪一侧，也不硬编码成
         // 「版本过低」——那份快照可能版本不低，只是没采集。
         const reason = (summary && summary.fallback_reason) || "version";
-        fbNote.textContent = t("sizeFallbackGeneric", whyKey(reason));
+        fallbackText = t("sizeFallbackGeneric", whyKey(reason));
       }
-      fbNote.classList.remove("hidden");
-      if (fbRow) fbRow.classList.remove("hidden");
-    } else {
-      fbNote.classList.add("hidden");
-      if (fbRow) fbRow.classList.add("hidden");
     }
-  }
-  // 采集过但有漏网条目时，在口径标签的悬停里披露出缺口，不在行内再增文字
-  if (srcHint) {
     const missing =
       (summary && summary.new && summary.new.actual_unrecorded) || 0;
-    if (missing > 0) {
-      srcHint.title = t("sizePartialUnrecorded", missing.toLocaleString());
-    } else {
-      srcHint.removeAttribute("title");
-    }
+    srcHint.title = [
+      fallbackText,
+      missing > 0 ? t("sizePartialUnrecorded", missing.toLocaleString()) : "",
+      t("sizeSourceTitle"),
+    ].filter(Boolean).join("\n");
   }
   const animateSummaryValue = (targetVal, formatter) => {
     if (dEl._mpCountRaf) {
@@ -1764,16 +1750,11 @@ function renderSummary(summary) {
     const total = (summary && summary.new && summary.new.total_size) || 0;
     dEl.className = "summary-delta size";
     animateSummaryValue(total, fmtBytes);
-    if (browseHint) {
-      browseHint.textContent = t("browseModeHint");
-      browseHint.classList.remove("hidden");
-    }
   } else {
     if (cap) cap.textContent = t("totalChange");
     const delta = summary.total_delta;
     dEl.className = "summary-delta " + (delta >= 0 ? "grow" : "shrink");
     animateSummaryValue(delta, fmtDelta);
-    if (browseHint) browseHint.classList.add("hidden");
   }
 
   const skipped = summary.old.skipped_count + summary.new.skipped_count;

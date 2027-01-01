@@ -1155,12 +1155,11 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
   flex-shrink: 0;
 }
 
-/* 常驻 148px 现代搜索框，聚焦平滑展开至 204px（1:1 对齐预览页 .rd-search-box） */
 .tree-search-wrap {
   display: flex;
   align-items: center;
   height: 26px;
-  width: 148px;
+  width: 28px;
   padding: 0 5px 0 3px;
   border-radius: var(--v2-r-sm);
   border: 1px solid var(--border);
@@ -1169,7 +1168,7 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
   overflow: hidden;
   transition: width calc(220ms * var(--mp-scale)) var(--ease-out-cubic), border-color 140ms ease, box-shadow 140ms ease;
 }
-.tree-search-wrap:focus-within,
+.tree-search-wrap.is-active,
 .tree-search-wrap.is-open {
   width: 204px;
   border-color: var(--accent);
@@ -1405,3 +1404,46 @@ body.is-search-panel-resizing .tree-wrap {
   }
 }
 .empty-hint { color: var(--text-muted); font-size: 12.5px; max-width: 390px; line-height: 1.7; }
+
+.more-btn { letter-spacing: 1px; }
+.action-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 5px;
+  min-width: 156px;
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--v2-r-md);
+  box-shadow: var(--v2-shadow-md);
+}
+.action-menu button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--v2-r-sm);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.action-menu button:is(:hover, :focus-visible) { background: var(--bg-hover); }
+.action-menu button:is(.is-active, .open) { color: var(--accent); }
+.action-menu button.danger { color: var(--grow); }
+.action-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px; }
+.action-menu kbd { font: inherit; color: var(--text-muted); }
+#settingsBtn { display: inline-flex; align-items: center; gap: 8px; }
+#settingsBtn svg { width: 16px; height: 16px; }
+.tree-search-wrap:not(.is-open, .is-active) { border-color: transparent; background: transparent; padding: 0; }
+.tree-search-wrap:not(.is-open, .is-active) .tree-search-input { display: none; }
+#sizeSourceHint { cursor: help; }
