@@ -8,6 +8,9 @@ let _ddAnchor = null;
 
 function selectSnapshot(which, path) {
   if (state.comparing) return;
+  const peer = snapByPath(which === "old" ? state.newPath : state.oldPath);
+  const reason = _getIncompatibleReason(snapByPath(path), null, peer);
+  if (reason) return toast(reason, true);
   if (which === "old") state.oldPath = path;
   else state.newPath = path;
   updatePickers();

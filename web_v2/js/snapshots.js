@@ -1169,7 +1169,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-act, .snap-pin, .snap-note, a, input")
+        ? e.target.closest("button, .snap-note, a, input")
         : null;
     if (interactive) el.dataset.noDrag = "1";
     else delete el.dataset.noDrag;
@@ -1190,7 +1190,7 @@ function _ensureSnapshotListDragWired(list) {
     if (!el || !list.contains(el)) return;
     const interactive =
       e.target && e.target.closest
-        ? e.target.closest("button, .snap-act, .snap-pin, .snap-note, a, input")
+        ? e.target.closest("button, .snap-note, a, input")
         : null;
     if (el.dataset.noDrag === "1" || interactive || _snapDropBusy) {
       delete el.dataset.noDrag;
@@ -1392,7 +1392,7 @@ function buildSnapEl(s, pins, oldSnap, newSnap) {
       <span class="snap-size">${escapeHtml(fmtBytes(snapshotDisplaySize(s)))}</span>
     </div>
     <div class="snap-time">
-      <span>${fmtShortTime(s.scanned_at)}</span>
+      <span class="snap-ago">${fmtShortTime(s.scanned_at)}</span>
       <span class="snap-root-side">${role}${autoTag}${pinBtn}</span>
     </div>
     ${noteLine}`;
