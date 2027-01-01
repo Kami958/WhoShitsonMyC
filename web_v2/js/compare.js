@@ -2537,35 +2537,6 @@ function collapseAllTree() {
   }
 }
 
-/** 折叠某目录节点及其子树内所有已展开目录（仅隐藏展开态，不卸载已加载子节点）。 */
-function collapseNodeSubtree(path) {
-  const esc = cssEscapeAttr(path);
-  const groups = new Set();
-  _allTreeNodes(`[data-path="${esc}"]`).forEach((row) => {
-    const grp = row.closest(".node-group");
-    if (grp) groups.add(grp);
-  });
-  for (const group of groups) {
-    group.classList.remove("is-open-group");
-    for (const g of group.querySelectorAll(".node-group.is-open-group")) {
-      g.classList.remove("is-open-group");
-    }
-    for (const ch of group.querySelectorAll(".children")) {
-      _resetChildrenAnimState(ch);
-    }
-    for (const tw of group.querySelectorAll(".twisty.open")) {
-      tw.classList.remove("open");
-    }
-    for (const r of group.querySelectorAll(".node.expanded, .node.is-open")) {
-      r.classList.remove("expanded", "is-open");
-      if (r.dataset.path != null) markPathOpen(r.dataset.path, false);
-    }
-  }
-  if (window.WsmcTreeEnhancer && typeof window.WsmcTreeEnhancer.onCollapsed === "function") {
-    window.WsmcTreeEnhancer.onCollapsed(path);
-  }
-}
-
 // ---- 对比树搜索 ----
 
 const SEARCH_PAGE_SIZE = 50;
@@ -3349,8 +3320,6 @@ function openCtxMenu(e, node) {
     el.classList.toggle("ctx-skipped-hide", isSkipped && el.dataset.cmd !== "reveal");
   });
   if (!isSkipped) {
-    const collapse = menu.querySelector('[data-cmd="collapse"]');
-    if (collapse) collapse.classList.toggle("hidden", !(node && node.is_dir && node.has_children));
     const migrate = menu.querySelector('[data-cmd="migrate"]');
     if (migrate) {
       // 只有普通目录可迁移；链接本身已经是目录链接，迁移没有意义
@@ -3419,8 +3388,6 @@ async function ctxCommand(cmd) {
     const p = fullPath(state.compareRoot, node.path);
     if (await copyText(p)) toast(t("copied", p));
     else toastWarn(t("copyFailed"));
-  } else if (cmd === "collapse") {
-    collapseNodeSubtree(node.path);
   } else if (cmd === "migrate") {
     const abs = fullPath(state.compareRoot, node.path);
     if (typeof openMigrateTab === "function") {
