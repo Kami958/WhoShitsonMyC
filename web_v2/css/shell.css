@@ -270,8 +270,7 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
 
 .side-head {
   box-sizing: border-box;
-  height: var(--v2-topbar-h);
-  min-height: var(--v2-topbar-h);
+  min-height: 48px;
   padding: 0 4px;
   display: flex;
   align-items: center;
@@ -519,9 +518,8 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
   padding: 8px 10px 8px 11px;
   border-radius: var(--v2-r-md);
   contain: layout style;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  box-shadow: var(--v2-shadow-sm);
+  background: transparent;
+  border: 1px solid transparent;
   cursor: default;
   transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease, scale 140ms var(--ease-out-cubic);
 }
@@ -539,11 +537,6 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
   box-shadow: none;
   cursor: grabbing;
 }
-.snap.is-dragging .snap-acts,
-.snapshot-list.is-snap-dragging .snap .snap-acts {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
 .snap.is-drop-before::after,
 .snap.is-drop-after::after {
   content: "";
@@ -560,19 +553,7 @@ body.is-sidebar-resizing .tool-dock { pointer-events: none; }
 }
 .snap.is-drop-before::after { top: -4.5px; }
 .snap.is-drop-after::after { bottom: -4.5px; }
-.snap:hover {
-  background: var(--bg);
-  border-color: var(--border-strong);
-  box-shadow: var(--v2-shadow-md);
-}
-.snap.is-pinned {
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg));
-  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
-}
-.snap.is-pinned:hover {
-  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
-}
+.snap:hover { background: var(--bg-hover); }
 .snap.sel-old {
   background: color-mix(in srgb, var(--old) 7%, var(--bg));
   border-color: color-mix(in srgb, var(--old) 42%, var(--border));
@@ -733,37 +714,6 @@ button.snap-auto-tag.is-link:focus-visible {
   font-size: 11.5px;
   color: var(--text-dim);
 }
-.snap-ago {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.snap-short-time {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-.snap-free {
-  color: var(--text-dim);
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.snap-meta {
-  margin-top: 2px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-dim);
-}
-.snap-files {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .snap-size {
   font-weight: 600;
   color: var(--text);
@@ -785,53 +735,6 @@ button.snap-auto-tag.is-link:focus-visible {
   transition: background-color 120ms ease, color 120ms ease;
 }
 .snap-note:hover { background: var(--bg-hover); color: var(--accent); }
-.snap-note-empty { color: var(--text-muted); font-style: italic; }
-
-/* 预览页核心：悬停才浮现的毛玻璃快捷条（告别丑陋常驻 5 按钮！） */
-.snap-acts {
-  position: absolute;
-  right: 5px;
-  bottom: 5px;
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  padding: 2px;
-  border-radius: var(--v2-r-sm);
-  background: var(--bg);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--v2-shadow-md);
-  opacity: 0;
-  translate: 0 3px;
-  pointer-events: none;
-  z-index: 4;
-  transition: opacity 130ms ease, translate calc(170ms * var(--mp-scale)) var(--ease-out-cubic);
-}
-.snap:is(:hover, :focus-within) .snap-acts {
-  opacity: 1;
-  translate: 0 0;
-  pointer-events: auto;
-}
-.snap-act {
-  appearance: none;
-  border: none;
-  background: transparent;
-  border-radius: 4px;
-  padding: 3px 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-dim);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 110ms ease, color 110ms ease;
-}
-.snap-act:hover { background: var(--bg-hover); color: var(--text); }
-.snap-act.old:hover { color: var(--old); background: color-mix(in srgb, var(--old) 12%, transparent); }
-.snap-act.new:hover,
-.snap-act.browse:hover,
-.snap-act.move-btn:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.snap-act.del:hover { color: var(--grow); background: color-mix(in srgb, var(--grow) 12%, transparent); }
-
-/* 侧栏底部 2 行极简工具栏（1:1 对齐预览页 .rd-side-foot） */
 .side-foot {
   border-top: 1px solid var(--border);
   padding: 7px 4px 2px;
@@ -938,8 +841,7 @@ html[data-theme="dark"] .theme-toggle-btn .theme-icon-moon { display: block; }
 /* 一体化双槽位对比栏（与左栏 .side-head、右栏 .tool-head 严格同高 --v2-topbar-h） */
 .comparebar {
   box-sizing: border-box;
-  height: var(--v2-topbar-h);
-  min-height: var(--v2-topbar-h);
+  min-height: 48px;
   padding: 0 12px;
   border-bottom: 1px solid var(--border);
   display: flex;

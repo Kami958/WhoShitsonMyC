@@ -126,6 +126,7 @@
           </div>
         </div>
         <div id="snapSortMenu" class="icon-menu hidden" role="menu" aria-labelledby="snapSortMenuBtn"></div>
+        <div id="snapshotMenu" class="action-menu" popover></div>
         <div id="snapshotList" class="snapshot-list">
           <div id="bootSkeleton" class="boot-skeleton" aria-hidden="true" inert data-boot-skeleton="1">
             <div class="snap-skeleton">
@@ -216,7 +217,7 @@
     <!-- 中央内嵌圆角纯白工作画布（1:1 对齐 .rd-workspace） -->
     <main class="main">
       <!-- 一体化双槽位对比栏 -->
-      <div class="comparebar">
+      <div class="comparebar hidden">
         <div class="v2-slot-pair">
           <div class="pick pick-old" id="pickOld" role="button" tabindex="0">
             <span class="pick-role old-c" data-i18n="pickOldLabel">基准</span>
@@ -238,7 +239,7 @@
         </div>
         <div class="comparebar-actions">
           <button id="compareBtn" class="btn-primary compare-btn" type="button" data-i18n="compare" disabled>对比</button>
-          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n="clearPick" data-i18n-title="clearPickTitle" title="清空基准与当前的选择" disabled>清空</button>
+          <button id="clearPickBtn" class="btn-plain" type="button" data-i18n-title="browseSnapshotTitle" title="展开" disabled>✕</button>
         </div>
       </div>
       <div id="compareBusy" class="compare-busy hidden" aria-live="polite"></div>
@@ -312,7 +313,7 @@
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
           </div>
           <p class="empty-title" data-i18n="emptyTitle">磁盘空间对比</p>
-          <p class="empty-hint" data-i18n="emptyHint">先扫描目录保存快照，空间变化后再扫同一目录，选两份快照对比即可</p>
+          <p class="empty-hint" data-i18n="browseHint">单击快照查看占用，按住 Ctrl 单击另一份快照对比变化。</p>
         </div>
         <div id="v2DrillBar" class="v2-drill-bar hidden"></div>
         <div id="v2StickyBar" class="v2-sticky-bar hidden"></div>

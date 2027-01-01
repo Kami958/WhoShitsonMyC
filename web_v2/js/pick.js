@@ -7,16 +7,31 @@
 let _ddAnchor = null;
 
 function selectSnapshot(which, path) {
+  if (state.comparing) return;
   if (which === "old") state.oldPath = path;
   else state.newPath = path;
-  // 手动改基准/当前后离开占用浏览（需再点对比）
-  if (state.treeMode === "browse") state.treeMode = "compare";
   updatePickers();
   renderSnapshotList();
+  if (state.oldPath && state.newPath) doCompare();
+}
+
+function compareWithCurrent(s) {
+  if (state.comparing) return;
+  const current = snapByPath(state.newPath);
+  if (!current || sameWinPath(current.path, s.path)) return browseSnapshot(s.path);
+  const reason = _getIncompatibleReason(s, null, current);
+  if (reason) return toast(reason, true);
+  const pair = [current, s].sort((a, b) => a.scanned_at - b.scanned_at);
+  [state.oldPath, state.newPath] = pair.map(item => item.path);
+  state.treeMode = "compare";
+  updatePickers();
+  renderSnapshotList();
+  return doCompare();
 }
 
 /** 交换「基准」与「当前」；若已出过结果则立即按新方向重新对比。 */
 function swapPick() {
+  if (state.comparing) return;
   [state.oldPath, state.newPath] = [state.newPath, state.oldPath];
   const swapBtn = $("#swapBtn");
   if (swapBtn) swapBtn.classList.toggle("is-flipped");
@@ -27,6 +42,8 @@ function swapPick() {
 
 /** 清空基准与当前的选择，并撤下已出的对比结果。 */
 function clearPick() {
+  if (state.comparing) return;
+  if (state.newPath && state.oldPath !== state.newPath) return browseSnapshot(state.newPath);
   state.oldPath = "";
   state.newPath = "";
   state.searchIncludeUnchanged = false;
@@ -48,49 +65,15 @@ function snapByPath(path) {
 }
 
 function updatePickers() {
+  const pair = state.oldPath && state.newPath && !sameWinPath(state.oldPath, state.newPath);
+  $(".comparebar").classList.toggle("hidden", !pair);
   const setPick = (role, path, pickId) => {
     const el = document.querySelector(`[data-role="${role}-value"]`);
     const pick = document.getElementById(pickId);
-    if (!el) return;
-    const inner = el.parentElement;
-    let noteEl = inner && inner.querySelector(`[data-role="${role}-note"]`);
-    if (inner && !noteEl) {
-      noteEl = document.createElement("span");
-      noteEl.className = "pick-note is-empty hidden";
-      noteEl.setAttribute("data-role", `${role}-note`);
-      inner.appendChild(noteEl);
-    }
     const s = snapByPath(path);
-    if (s) {
-      pick && pick.classList.add("is-filled");
-      el.innerHTML =
-        `${fmtTime(s.scanned_at)} <span class="path">· ${escapeHtml(s.root)}</span>`;
-      el.classList.remove("placeholder");
-      // 已选中：始终显示备注行，无备注写「无备注」，左右框同高
-      const noteText = (s.note || "").trim();
-      if (noteEl) {
-        if (noteText) {
-          noteEl.textContent = noteText;
-          noteEl.title = noteText;
-          noteEl.classList.remove("is-empty");
-        } else {
-          noteEl.textContent = t("pickNoNote");
-          noteEl.title = "";
-          noteEl.classList.add("is-empty");
-        }
-        noteEl.classList.remove("hidden");
-      }
-    } else {
-      pick && pick.classList.remove("is-filled");
-      el.textContent = t("pickPlaceholder");
-      el.classList.add("placeholder");
-      // 未选中：隐藏备注行，占位文案与「基准/当前」垂直居中
-      if (noteEl) {
-        noteEl.textContent = "";
-        noteEl.title = "";
-        noteEl.classList.add("is-empty", "hidden");
-      }
-    }
+    pick.classList.toggle("is-filled", !!s);
+    pick.title = s?.note || "";
+    el.textContent = s ? `${fmtShortTime(s.scanned_at)} · ${s.root}` : t("pickPlaceholder");
   };
   setPick("old", state.oldPath, "pickOld");
   setPick("new", state.newPath, "pickNew");
@@ -98,8 +81,8 @@ function updatePickers() {
   // 同一快照也可点「对比」：进入占用展开
   const ok = !!(state.oldPath && state.newPath);
   $("#compareBtn").disabled = !ok || state.comparing;
-  $("#swapBtn").disabled = !(state.oldPath || state.newPath);
-  $("#clearPickBtn").disabled = !(state.oldPath || state.newPath);
+  $("#swapBtn").disabled = state.comparing || !(state.oldPath || state.newPath);
+  $("#clearPickBtn").disabled = state.comparing || !(state.oldPath || state.newPath);
 }
 
 /** 关闭快照选择下拉，并复位触发槽位的展开态箭头。 */
