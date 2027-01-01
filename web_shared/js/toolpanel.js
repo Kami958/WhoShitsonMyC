@@ -85,9 +85,9 @@ function _setToolPanelRawWidth(px) {
 
 /** 启动时把「默认页签」从 localStorage 恢复；展开状态由 settings.yaml 决定。 */
 function restoreToolPanelState() {
-  // 无上次记录时默认停在「目录链接」；有记录则恢复上次页签。
+  // 首次打开使用当前界面排在第一位的页签。
   // 业务跳转（如加入待删除后自动切到该页）不受影响，见 openToolPanel("pending") 调用点。
-  let tab = "link";
+  let tab = document.querySelector(".tool-tab")?.getAttribute("data-tool-tab") || "link";
   try {
     const savedTab = localStorage.getItem(_TOOL_TAB_KEY);
     if (savedTab && (savedTab === "pending" || savedTab === "link")) {
